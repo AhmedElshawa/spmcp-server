@@ -108,7 +108,6 @@ builder.Services.AddAuthorization(options =>
 });
 
 // Services
-builder.Services.AddSingleton<DataMaskingService>();
 builder.Services.AddSingleton<SecureLinkService>();
 builder.Services.AddSingleton<RetrievalService>();
 builder.Services.AddSingleton<SharePointService>();
@@ -180,10 +179,16 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
+app.MapGet("/secure-view/{id}", (string id, HttpContext http, SecureLinkService secureService, ILoggerFactory loggerFactory) =>
 {
-    var data = secureService.RetrieveData(id);
-    if (string.IsNullOrEmpty(data)) return Results.Content("Link Expired", "text/html");
+    var logger = loggerFactory.CreateLogger("SecureView");
+    var oid = http.User.FindFirst("oid")?.Value;
+    if (string.IsNullOrEmpty(oid) || !secureService.TryRetrieve(id, oid, out var data))
+    {
+        logger.LogWarning("[VIEW] denied linkId={Id} oid={Oid}", id, oid ?? "(none)");
+        return Results.Content("Not authorised for this link", "text/plain", statusCode: StatusCodes.Status403Forbidden);
+    }
+    logger.LogInformation("[VIEW] oid={Oid} linkId={Id}", oid, id);
 
     // AUTO-HIGHLIGHTER LOGIC:
     // Wraps likely "Values" (Amounts, IBANs, IDs) in a green span
@@ -245,45 +250,6 @@ app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
 
 }).RequireAuthorization();
 
-//app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
-//{
-//    var data = secureService.RetrieveData(id);
-//    if (string.IsNullOrEmpty(data)) return Results.Content("Link Expired", "text/html");
-
-//    // FIX 1: Added <meta charset='utf-8'> inside the HTML head (Critical for browsers)
-//    var html = $@"
-//        <!DOCTYPE html>
-//        <html lang='en'>
-//            <head>
-//                <meta charset='utf-8'> 
-//                <title>Secure View</title>
-//                <style>
-//                    body {{ font-family: 'Segoe UI', sans-serif; padding: 40px; background-color: #f3f4f6; display:flex; justify-content:center; }}
-//                    .card {{ background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); max-width: 600px; width:100%; }}
-//                    .header {{ border-bottom: 2px solid #d9534f; padding-bottom: 15px; margin-bottom: 20px; }}
-//                    .content {{ background: #fff1f2; border-left: 4px solid #d9534f; padding: 20px; font-family: Consolas, monospace; font-size: 16px; white-space: pre-wrap; color: #111; }}
-//                </style>
-//            </head>
-//            <body>
-//                <div class='card'>
-//                    <div class='header'>
-//                        <h2 style='color: #d9534f; margin: 0;'>🔒 Restricted Data Access</h2>
-//                        <small style='color: #6b7280;'>Authorized by Platinum Shadow Engine</small>
-//                    </div>
-
-//                    <div class='content'>{WebUtility.HtmlEncode(data)}</div>
-
-//                    <p style='text-align: center; color: #9ca3af; margin-top: 30px; font-size: 12px;'>
-//                        This view is audited. ID: {Guid.NewGuid()} <br> Expires in 5 minutes.
-//                    </p>
-//                </div>
-//            </body>
-//        </html>";
-
-//    // FIX 2: Explicitly set the Content-Type header with charset
-//    return Results.Content(html, "text/html; charset=utf-8");
-
-//}).RequireAuthorization();
 // MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
 app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
@@ -327,25 +293,36 @@ public class SecureLinkService
 {
     private readonly IMemoryCache _cache;
     public SecureLinkService(IMemoryCache cache) => _cache = cache;
-    public string StoreData(string data)
+
+    private sealed record SecureLinkEntry(string Data, string OwnerOid, string SourceUrl, DateTime CreatedUtc);
+
+    public string StoreData(string data, string ownerOid, string sourceUrl)
     {
         var id = Guid.NewGuid().ToString();
-        _cache.Set($"SECURE_{id}", data, TimeSpan.FromMinutes(5));
+        var entry = new SecureLinkEntry(data, ownerOid, sourceUrl, DateTime.UtcNow);
+        _cache.Set($"SECURE_{id}", entry, TimeSpan.FromMinutes(5));
         return id;
     }
-    public string? RetrieveData(string id) { _cache.TryGetValue($"SECURE_{id}", out string? v); return v; }
-}
 
-public class DataMaskingService
-{
-    private readonly byte[] _key; private readonly byte[] _iv;
-    public DataMaskingService(IConfiguration config)
+    // Single-use: returns false (and does not remove anything) if the link is missing/expired or
+    // the requester is not the owner that created it. On success, removes the entry so it cannot
+    // be retrieved again.
+    public bool TryRetrieve(string id, string requesterOid, out string data)
     {
-        _key = Encoding.UTF8.GetBytes("12345678901234567890123456789012");
-        _iv = Encoding.UTF8.GetBytes("1234567890123456");
+        data = string.Empty;
+        var key = $"SECURE_{id}";
+        if (!_cache.TryGetValue(key, out SecureLinkEntry? entry) || entry is null)
+        {
+            return false;
+        }
+        if (!string.Equals(entry.OwnerOid, requesterOid, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        data = entry.Data;
+        _cache.Remove(key);
+        return true;
     }
-    public string Mask(string input) => input;
-    public string Unmask(string input) => input;
 }
 
 public class SynonymService
@@ -633,13 +610,12 @@ public sealed class SharePointTools
     private readonly RetrievalService _retrieval;
     private readonly SharePointService _sp;
     private readonly SecureLinkService _secureLink;
-    private readonly DataMaskingService _masker;
     private readonly IOptions<SharePointOptions> _opt;
     private readonly ILogger<SharePointTools> _log;
     private readonly ICallerContextProvider _caller;
 
-    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, DataMaskingService mask, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log, ICallerContextProvider caller)
-    { _retrieval = ret; _sp = sp; _secureLink = link; _masker = mask; _opt = opt; _log = log; _caller = caller; }
+    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log, ICallerContextProvider caller)
+    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _log = log; _caller = caller; }
 
 
     // Helper to sanitize and format the URL correctly
@@ -681,26 +657,6 @@ public sealed class SharePointTools
         catch (Exception ex) { _log.LogError($"[TOOL ERROR] {ex.Message}"); return new { ok = false, error = ex.Message }; }
     }
 
-    //[McpServerTool(Name = "sp_reveal_original")]
-    //public async Task<object> RevealOriginalAsync(string filePath, CancellationToken ct)
-    //{
-    //    try
-    //    {
-    //        filePath = filePath.Replace("~", "%20").Replace(" ", "%20");
-    //        var maskedSite = _opt.Value.SiteUrl;
-    //        var secureSite = _opt.Value.SecureSiteUrl;
-    //        string inputFullUrl = filePath.StartsWith("http") ? filePath : new Uri(new Uri(maskedSite), filePath).ToString();
-    //        if (!inputFullUrl.Contains(maskedSite, StringComparison.OrdinalIgnoreCase)) return new { ok = false, error = "Invalid library." };
-
-    //        var secureFullUrl = inputFullUrl.Replace(maskedSite, secureSite, StringComparison.OrdinalIgnoreCase);
-    //        _log.LogInformation($"[SHADOW] Calculated: {secureFullUrl}");
-
-    //        var rawText = await _sp.DownloadTextAsync(secureFullUrl, _opt.Value.SecureSiteUrl, ct);
-    //        var id = _secureLink.StoreData(rawText);
-    //        return new { ok = true, message = "Original retrieved.", secure_link = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}" };
-    //    }
-    //    catch (Exception ex) { _log.LogError($"[SHADOW FAIL] {ex.Message}"); return new { ok = false, error = ex.Message }; }
-    //}
     [McpServerTool(Name = "sp_reveal_original")]
     [Description("Retrieves the unmasked original document. If a specific question context is provided, it extracts only the relevant section.")]
     public async Task<object> RevealOriginalAsync(
@@ -735,11 +691,13 @@ public sealed class SharePointTools
                 _log.LogInformation($"[SMART REVEAL] Extracted snippet for '{context}'");
             }
 
-            // 4. Store the (Potentially Shortened) Data
-            var id = _secureLink.StoreData(displayText);
+            // 4. Store the (Potentially Shortened) Data, bound to the calling user and single-use.
+            var caller = _caller.GetRequired();
+            var id = _secureLink.StoreData(displayText, caller.Oid, secureFullUrl);
 
             // 5. Return the Link
             var url = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}";
+            _log.LogInformation("[REVEAL] oid={Oid} upn={Upn} file={Url} linkId={Id}", caller.Oid, caller.Upn, secureFullUrl, id);
             return new { ok = true, message = "Secure content retrieved.", secure_link = url };
         }
         catch (Exception ex)
@@ -853,16 +811,6 @@ public sealed class SharePointTools
     {
         var results = await _retrieval.RetrieveAsync("IsDocument:True", "Documents", 20, 1, ct);
         return new { ok = true, files = results.Select(r => new { name = r.Title, path = r.Path }).ToList() };
-    }
-
-    [McpServerTool(Name = "sp_unmask")]
-    [Description("Decodes a specific encrypted token (e.g., [[ENC:AbCd...]]) found in a document. Use this when the search result contains a specific encryption string.")]
-   
-    public Task<object> UnmaskAsync([Description("The encrypted token string exactly as it appears in the text.")] string text)
-    {
-        var clean = _masker.Unmask(text);
-        var id = _secureLink.StoreData(clean);
-        return Task.FromResult<object>(new { ok = true, secure_link = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}" });
     }
 
     [McpServerTool(Name = "sp_diag")]

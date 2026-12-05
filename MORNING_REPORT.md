@@ -26,7 +26,25 @@ Notes/ambiguous-decision log:
 
 ## Stage 2 — caller context
 
-Status: **done**. Commit `9afc3e8`.
+Status: **done**. Commit `ca92742`.
 
 Files changed:
 - `src/SPMCP.Server/Program.cs` — added `builder.Services.AddHttpContextAccessor()`; added `CallerContext` record (`Oid`, `Upn`, `Name`), `ICallerContextProvider` interface (`GetRequired()`), and a scoped `CallerContextProvider` implementation reading `oid`/`preferred_username` (fallback `upn`)/`name` from `HttpContext.User`, throwing `UnauthorizedAccessException` if `oid` is missing or `HttpContext` is null; registered via `AddScoped<ICallerContextProvider, CallerContextProvider>()`. Injected `ICallerContextProvider` into `SharePointTools`'s constructor (new `_caller` field, not yet used by any method body — wiring only, per Stage 2 scope).
+
+## Stage 3 — owner-bound single-use links
+
+Status: **done**. Commit (pending).
+
+Files changed:
+- `src/SPMCP.Server/Program.cs`:
+  - `SecureLinkService.StoreData` changed to `StoreData(string data, string ownerOid, string sourceUrl)`, storing a private `SecureLinkEntry` record `{ Data, OwnerOid, SourceUrl, CreatedUtc }` under key `SECURE_{id}`; 5-minute absolute expiry unchanged.
+  - Added `SecureLinkService.TryRetrieve(string id, string requesterOid, out string data)`: returns `false` without side effects if the id is missing/expired or `OwnerOid != requesterOid`; on success removes the cache entry (single-use) and returns `true`.
+  - `RevealOriginalAsync`: now resolves the caller via `ICallerContextProvider.GetRequired()`, passes `caller.Oid` and `secureFullUrl` to `StoreData`, and logs `Information` `"[REVEAL] oid={Oid} upn={Upn} file={Url} linkId={Id}"` via structured logging (message-template form, not string interpolation). Return shape (`{ ok, message, secure_link }` / `{ ok, error }`) is unchanged.
+  - Deleted `UnmaskAsync` (the `sp_unmask` MCP tool) and `DataMaskingService` entirely — class definition, DI registration (`AddSingleton<DataMaskingService>()`), and the `_masker` constructor parameter/field on `SharePointTools`.
+  - `/secure-view/{id}` endpoint: still `.RequireAuthorization()` on the default (cookie/OIDC) scheme; now reads the signed-in `oid` claim from `HttpContext.User`, calls `TryRetrieve(id, oid, out data)`, and returns `Results.Content("Not authorised for this link", "text/plain", statusCode: 403)` on failure (logging a Warning), or renders the page as before and logs `Information` `"[VIEW] oid={Oid} linkId={Id}"` on success.
+  - Deleted the commented-out duplicate `/secure-view/{id}` endpoint (dead code block, ~45 lines) that sat between the live endpoint and the `/mcp/stream` mapping.
+
+Notes/ambiguous-decision log:
+- Also deleted a second, unrelated piece of dead code: a fully commented-out earlier draft of `RevealOriginalAsync` (the `//[McpServerTool...]` block immediately above the live method). It was directly adjacent to the method this stage modifies and already non-functional (commented out); removing it avoided leaving stale code referencing the just-deleted `StoreData(string)` overload in a comment. Logged here per the "no refactors outside listed stages" rule, since it was not explicitly named by line number in the Stage 3 instructions.
+- The instructions said "return `Results.StatusCode(403)` with body ...". `Results.StatusCode(int)` in ASP.NET Core minimal APIs does not accept a body parameter, so the smallest change that satisfies "403 status + exact body text" was `Results.Content(text, "text/plain", statusCode: 403)`.
+- `DataMaskingService`'s `Mask`/`Unmask` were literal no-op passthroughs (confirmed in the earlier read-only audit) and are not called anywhere else in the codebase (`sp_retrieve`/`sp_download`/`sp_list_files`/`sp_diag` never called `Mask`), so removing them has no behavioral effect beyond removing the (already-fake) `sp_unmask` tool.
