@@ -120,6 +120,7 @@ builder.Services.AddSingleton<SecureLinkService>();
 builder.Services.AddSingleton<RetrievalService>();
 builder.Services.AddSingleton<SharePointService>();
 builder.Services.AddScoped<ICallerContextProvider, CallerContextProvider>();
+builder.Services.AddSingleton<ILoginNameMapper, ConfigLoginNameMapper>();
 builder.Services.AddSingleton<SynonymService>(sp =>
     new SynonymService("synonyms.json", sp.GetRequiredService<ILogger<SynonymService>>()));
 
@@ -626,9 +627,10 @@ public sealed class SharePointTools
     private readonly IOptions<SpmcpServerOptions> _spmcp;
     private readonly ILogger<SharePointTools> _log;
     private readonly ICallerContextProvider _caller;
+    private readonly ILoginNameMapper _loginMapper;
 
-    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcp, ILogger<SharePointTools> log, ICallerContextProvider caller)
-    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _spmcp = spmcp; _log = log; _caller = caller; }
+    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcp, ILogger<SharePointTools> log, ICallerContextProvider caller, ILoginNameMapper loginMapper)
+    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _spmcp = spmcp; _log = log; _caller = caller; _loginMapper = loginMapper; }
 
 
     // Helper to sanitize and format the URL correctly
@@ -706,6 +708,22 @@ public sealed class SharePointTools
 
             // 4. Store the (Potentially Shortened) Data, bound to the calling user and single-use.
             var caller = _caller.GetRequired();
+
+            var spLogin = _loginMapper.MapUpnToLogin(caller.Upn);
+            if (spLogin == null)
+            {
+                _log.LogWarning("[DENY] oid={Oid} file={Url} reason=login-mapping-failed", caller.Oid, secureFullUrl);
+                return new { ok = false, error = "Caller identity could not be mapped to SharePoint" };
+            }
+
+            var fileServerRelativeUrl = new Uri(secureFullUrl).AbsolutePath;
+            var canRead = await _sp.UserCanReadAsync(fileServerRelativeUrl, spLogin, ct);
+            if (!canRead)
+            {
+                _log.LogWarning("[DENY] oid={Oid} file={Url}", caller.Oid, secureFullUrl);
+                return new { ok = false, error = "You do not have permission to view the original document" };
+            }
+
             var id = _secureLink.StoreData(displayText, caller.Oid, secureFullUrl);
 
             // 5. Return the Link
@@ -851,6 +869,42 @@ public sealed class SpmcpServerOptions
     [Required] public string QdrantCollection { get; set; } = "";
     [Range(1, int.MaxValue)] public int EmbeddingDimension { get; set; }
     [Required] public string SecurePathPrefix { get; set; } = "/secure-view";
+
+    // Stage 5: used by ILoginNameMapper to turn a caller's UPN into a SharePoint claims login name.
+    // Not [Required]: an empty/unmapped domain is a legitimate "mapping not possible" outcome, not a startup failure.
+    public string LoginNameFormat { get; set; } = "i:0#.w|{DOMAIN}\\{SAM}";
+    public Dictionary<string, string> UpnDomainToNetbios { get; set; } = new();
+}
+
+public interface ILoginNameMapper
+{
+    string? MapUpnToLogin(string? upn);
+}
+
+public sealed class ConfigLoginNameMapper : ILoginNameMapper
+{
+    private readonly SpmcpServerOptions _opt;
+    public ConfigLoginNameMapper(IOptions<SpmcpServerOptions> opt) => _opt = opt.Value;
+
+    public string? MapUpnToLogin(string? upn)
+    {
+        if (string.IsNullOrWhiteSpace(upn)) return null;
+        var at = upn.IndexOf('@');
+        if (at <= 0 || at == upn.Length - 1) return null;
+
+        var sam = upn.Substring(0, at);
+        var domain = upn.Substring(at + 1);
+
+        string? netbios = null;
+        foreach (var kv in _opt.UpnDomainToNetbios)
+        {
+            if (string.Equals(kv.Key, domain, StringComparison.OrdinalIgnoreCase)) { netbios = kv.Value; break; }
+        }
+        if (netbios == null) return null;
+
+        var format = string.IsNullOrWhiteSpace(_opt.LoginNameFormat) ? "i:0#.w|{DOMAIN}\\{SAM}" : _opt.LoginNameFormat;
+        return format.Replace("{DOMAIN}", netbios).Replace("{SAM}", sam);
+    }
 }
 
 public sealed class SharePointClient
@@ -912,8 +966,39 @@ public sealed class SharePointService
 {
     private readonly SharePointClient _client;
     private readonly ILogger<SharePointService> _log;
-    public SharePointService(SharePointClient c, ILogger<SharePointService> l) { _client = c; _log = l; }
+    private readonly IOptions<SharePointOptions> _opt;
+    public SharePointService(SharePointClient c, ILogger<SharePointService> l, IOptions<SharePointOptions> opt) { _client = c; _log = l; _opt = opt; }
     public async Task<string> GetCurrentUserAsync(CancellationToken ct) => "User Check OK";
+
+    // Stage 5 permission gate: GETs SharePoint's GetUserEffectivePermissions for a given file + SharePoint login
+    // name, parses BasePermissions.Low, and returns true only if ViewListItems (bit 0, value 1) is set.
+    public async Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)
+    {
+        try
+        {
+            var secureSite = _opt.Value.SecureSiteUrl.TrimEnd('/');
+            var segments = fileServerRelativeUrl.Split('/');
+            var safePath = string.Join("/", segments.Select(s => Uri.EscapeDataString(s)));
+            var loginEncoded = Uri.EscapeDataString(spLoginName);
+            var url = $"{secureSite}/_api/web/GetFileByServerRelativeUrl('{safePath}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{loginEncoded}'";
+
+            var doc = await _client.GetAsync(url, ct);
+            if (!JsonHelpers.TryPath(doc.RootElement, "d.GetUserEffectivePermissions.Low", out var lowEl))
+                if (!JsonHelpers.TryPath(doc.RootElement, "GetUserEffectivePermissions.Low", out lowEl))
+                    return false;
+
+            var low = lowEl.ValueKind == JsonValueKind.String ? lowEl.GetString() : lowEl.ToString();
+            if (string.IsNullOrEmpty(low) || !ulong.TryParse(low, out var lowValue)) return false;
+
+            const ulong ViewListItems = 1; // BasePermissions Low bit 0
+            return (lowValue & ViewListItems) == ViewListItems;
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[PERM CHECK FAILED] {ex.Message}");
+            return false;
+        }
+    }
 
     public async Task<IReadOnlyList<SpFileInfo>> SearchFilesAsync(string kql, int top, CancellationToken ct)
     {

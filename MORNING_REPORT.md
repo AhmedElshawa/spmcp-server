@@ -70,3 +70,20 @@ Notes/ambiguous-decision log:
 - `Masking:Key`/`Masking:IV` in `appsettings.example.json` are now orphaned (the `DataMaskingService` that read them was deleted in Stage 3) — left as-is since removing config keys was not requested in any listed stage; see "Observed, not changed" in the final report.
 - Did not touch the commented-out dead `COLLECTION_NAME` reference inside the disabled `//` block above the live `SearchVectorsAsync` method (not reachable code, out of scope for this stage).
 
+## Stage 5 — SharePoint permission gate (code only, untested)
+
+Status: **done**. Commit (this stage).
+
+Files changed:
+- `src/SPMCP.Server/Program.cs`:
+  - `SharePointService`: now takes `IOptions<SharePointOptions>` in its constructor (for `SecureSiteUrl`). Added `Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)`: GETs `{SecureSiteUrl}/_api/web/GetFileByServerRelativeUrl('{escaped}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{urlEncodedLogin}'` via the existing `SharePointClient.GetAsync`, parses `GetUserEffectivePermissions.Low` (tries both the `d.*`-wrapped and unwrapped OData shapes), and returns `true` only if bit 0 (`ViewListItems`, value 1) is set; any parse/HTTP failure is logged as a Warning and treated as "cannot read" (fail closed).
+  - Added `ILoginNameMapper` with one implementation, `ConfigLoginNameMapper`, reading `Spmcp:LoginNameFormat` (default `"i:0#.w|{DOMAIN}\{SAM}"`) and `Spmcp:UpnDomainToNetbios` (dictionary) to turn a UPN (`sam@domain`) into a SharePoint claims login name; returns `null` if the UPN can't be split, or its domain isn't in the map. Registered as singleton.
+  - `SpmcpServerOptions`: added `LoginNameFormat` and `UpnDomainToNetbios` properties (not `[Required]` — an unmapped domain is a legitimate "mapping not possible" result, not a startup-time misconfiguration).
+  - `SharePointTools`: injected `ILoginNameMapper`. In `RevealOriginalAsync`, before `StoreData`: maps `caller.Upn` to a SharePoint login via `ILoginNameMapper`; if `null`, logs a Warning and returns `{ ok = false, error = "Caller identity could not be mapped to SharePoint" }`. Otherwise derives the file's server-relative path from `secureFullUrl` and calls `UserCanReadAsync`; if `false`, logs Warning `"[DENY] oid={Oid} file={Url}"` and returns `{ ok = false, error = "You do not have permission to view the original document" }`.
+- `src/SPMCP.Server/appsettings.example.json` — added `LoginNameFormat` and `UpnDomainToNetbios` (placeholder tenant-domain → NETBIOS entry) under `"Spmcp"`.
+
+Notes/ambiguous-decision log:
+- This stage is **code-only and untested** per its own heading — no live SharePoint call was made (would violate the "no network access" global rule); `UserCanReadAsync`'s JSON-shape parsing is based on the documented SharePoint REST `GetUserEffectivePermissions`/`BasePermissions` response shape, consistent with the `d.*`-wrapped pattern this codebase already uses elsewhere (`odata=verbose` Accept header), with a fallback to the unwrapped shape for safety.
+- `fileServerRelativeUrl` is derived from `secureFullUrl` via `new Uri(secureFullUrl).AbsolutePath` — the spec's parameter name implies a server-relative path, and this is the smallest way to get one from the full URL already computed earlier in the method.
+- Any failure in `UserCanReadAsync` (HTTP error, unexpected JSON shape) returns `false` (deny), not an exception — fails closed rather than silently granting access on an unexpected response.
+
