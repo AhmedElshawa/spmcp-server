@@ -1,0 +1,12 @@
+{
+  "leave": [ "vacation", "time off", "pto", "holiday", "absence", "annual leave", "agaza" ],
+  "salary": [ "payroll", "pay", "wages", "compensation", "earnings", "meratab" ],
+  "employee": [ "staff", "worker", "associate", "team member", "colleague", "mowazaf" ],
+  "remote": [ "work from home", "wfh", "telework", "off-site", "shoghl men el bait" ],
+  "recruitment": [ "hiring", "staffing", "talent acquisition", "new hire", "tawzeef" ],
+  "insurance": [ "health plan", "coverage", "medical insurance", "ta'meen" ],
+  "hr": [ "human resources", "people operations", "personnel", "mawared bashariya" ],
+  "computer": [ "laptop", "device", "workstation", "machine", "gehaz" ],
+  "password": [ "login", "credentials", "reset password", "reset kelmet el serr" ],
+  "vpn": [ "remote access", "secure connection", "network access" ]
+}

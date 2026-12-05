@@ -1,0 +1,34 @@
+# Embedding Model
+
+The embedding model used by both `SPMCP.Server` and `SPMCP.Indexer` is
+**bert-base-multilingual-cased (mBERT) exported to ONNX**.
+
+- `vocab.txt` has 119,547 tokens, with `[PAD]` at line 1 and `[unused1]`–`[unused4]`
+  at lines 2–5, and 4,841 Arabic-script tokens.
+- `model.onnx` SHA256: `1724C10BA3B33B58AFB6CE73BBF3E0528921BD4D4E1BF5A569B6D73F234E72BF`
+- The same `model.onnx` file is deployed with the server under IIS (identical hash).
+- Vector dimension: **768** (Cosine distance). The Qdrant collection `sharepoint_docs`
+  is 768-dim, Cosine, with 181 points at time of writing — this is the authoritative
+  pairing for `SPMCP.Server` and `SPMCP.Indexer`.
+
+Indexing is run manually by starting `SPMCP.Indexer`; it performs a full crawl each
+run. There is no scheduled job in the lab, even though the worker code contains an
+hourly loop.
+
+Alternative tried and abandoned: all-MiniLM-L6-v2 ONNX (384-dim, 30,522 vocab,
+English-only); faster and smaller but incompatible with the multilingual corpus
+target. Not included in this repository.
+
+Validation status: English documents indexed and queried end-to-end; Arabic and
+French not yet tested end-to-end.
+
+## Model/vocab files excluded from this repository
+
+`model.onnx`, `vocab.txt`, and onnxruntime native binaries are excluded from the
+repository tree (see `.gitignore`) and must be fetched separately by a setup script.
+Their original locations at the time of this import were:
+
+- `SPMCP.Server`: `9_shadowDocument - semantic - hybrid-AR\9_shadowDocument - semantic - hybrid-AR\SPMCP\model.onnx`
+  and `...\SPMCP\vocab.txt` (lab source folder; same binary also deployed under IIS
+  on the lab server)
+- `SPMCP.Indexer`: `C:\1\2\2\SPMCP.Indexer\model.onnx` and `C:\1\2\2\SPMCP.Indexer\vocab.txt`
