@@ -23,3 +23,10 @@ Files changed:
 Notes/ambiguous-decision log:
 - `Microsoft.AspNetCore.Authentication.JwtBearer` and `Microsoft.Identity.Web` 3.3.0 were already referenced in `SPMCP.csproj` — no package changes were needed.
 - `AddMicrosoftIdentityWebApp(...)` returns a derived builder type that is not statically an `AuthenticationBuilder`, so `AddMicrosoftIdentityWebApi` could not be chained directly off its return value (compiler error). Fixed by calling both extension methods off the original `AuthenticationBuilder` instance returned by `AddAuthentication(...)` instead of chaining — functionally identical registration, same `IServiceCollection`.
+
+## Stage 2 — caller context
+
+Status: **done**. Commit `9afc3e8`.
+
+Files changed:
+- `src/SPMCP.Server/Program.cs` — added `builder.Services.AddHttpContextAccessor()`; added `CallerContext` record (`Oid`, `Upn`, `Name`), `ICallerContextProvider` interface (`GetRequired()`), and a scoped `CallerContextProvider` implementation reading `oid`/`preferred_username` (fallback `upn`)/`name` from `HttpContext.User`, throwing `UnauthorizedAccessException` if `oid` is missing or `HttpContext` is null; registered via `AddScoped<ICallerContextProvider, CallerContextProvider>()`. Injected `ICallerContextProvider` into `SharePointTools`'s constructor (new `_caller` field, not yet used by any method body — wiring only, per Stage 2 scope).

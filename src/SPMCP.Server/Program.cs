@@ -42,6 +42,7 @@ builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 
 builder.Services.AddMemoryCache();
+builder.Services.AddHttpContextAccessor();
 
 // Auth (Entra ID)
 // Browser/cookie scheme (unchanged): used for the /secure-view interactive sign-in flow.
@@ -111,6 +112,7 @@ builder.Services.AddSingleton<DataMaskingService>();
 builder.Services.AddSingleton<SecureLinkService>();
 builder.Services.AddSingleton<RetrievalService>();
 builder.Services.AddSingleton<SharePointService>();
+builder.Services.AddScoped<ICallerContextProvider, CallerContextProvider>();
 builder.Services.AddSingleton<SynonymService>(sp =>
     new SynonymService("synonyms.json", sp.GetRequiredService<ILogger<SynonymService>>()));
 
@@ -291,6 +293,35 @@ app.Run();
 // ------------------------------------------------------------
 // 3. SERVICES
 // ------------------------------------------------------------
+
+// Caller identity extracted from the validated delegated user token (see Stage 1 "McpUser" policy).
+public sealed record CallerContext(string Oid, string? Upn, string? Name);
+
+public interface ICallerContextProvider
+{
+    CallerContext GetRequired();
+}
+
+public sealed class CallerContextProvider : ICallerContextProvider
+{
+    private readonly IHttpContextAccessor _httpContextAccessor;
+    public CallerContextProvider(IHttpContextAccessor httpContextAccessor) => _httpContextAccessor = httpContextAccessor;
+
+    public CallerContext GetRequired()
+    {
+        var httpContext = _httpContextAccessor.HttpContext
+            ?? throw new UnauthorizedAccessException("No HttpContext is available to resolve the caller identity.");
+        var user = httpContext.User;
+        var oid = user?.FindFirst("oid")?.Value;
+        if (string.IsNullOrEmpty(oid))
+        {
+            throw new UnauthorizedAccessException("Caller identity is missing the required 'oid' claim.");
+        }
+        var upn = user?.FindFirst("preferred_username")?.Value ?? user?.FindFirst("upn")?.Value;
+        var name = user?.FindFirst("name")?.Value;
+        return new CallerContext(oid, upn, name);
+    }
+}
 
 public class SecureLinkService
 {
@@ -605,9 +636,10 @@ public sealed class SharePointTools
     private readonly DataMaskingService _masker;
     private readonly IOptions<SharePointOptions> _opt;
     private readonly ILogger<SharePointTools> _log;
+    private readonly ICallerContextProvider _caller;
 
-    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, DataMaskingService mask, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log)
-    { _retrieval = ret; _sp = sp; _secureLink = link; _masker = mask; _opt = opt; _log = log; }
+    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, DataMaskingService mask, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log, ICallerContextProvider caller)
+    { _retrieval = ret; _sp = sp; _secureLink = link; _masker = mask; _opt = opt; _log = log; _caller = caller; }
 
 
     // Helper to sanitize and format the URL correctly
