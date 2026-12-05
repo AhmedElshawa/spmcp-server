@@ -6,6 +6,7 @@
 #nullable enable
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -43,13 +44,66 @@ builder.Logging.AddConsole();
 builder.Services.AddMemoryCache();
 
 // Auth (Entra ID)
-builder.Services.AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme)
-    .AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"));
+// Browser/cookie scheme (unchanged): used for the /secure-view interactive sign-in flow.
+var authBuilder = builder.Services.AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme);
+authBuilder.AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"));
+
+// API/token scheme (new): used by the MCP endpoint to authenticate the calling user via a
+// delegated access token instead of AllowAnonymous(). Registered alongside the cookie scheme
+// above without changing the default scheme, so the browser flow is unaffected.
+authBuilder.AddMicrosoftIdentityWebApi(
+    configureJwtBearerOptions: options =>
+    {
+        options.Events ??= new JwtBearerEvents();
+        var existingOnTokenValidated = options.Events.OnTokenValidated;
+        options.Events.OnTokenValidated = async context =>
+        {
+            if (existingOnTokenValidated is not null)
+            {
+                await existingOnTokenValidated(context);
+            }
+
+            var logger = context.HttpContext.RequestServices
+                .GetRequiredService<ILoggerFactory>()
+                .CreateLogger("Auth");
+            var principal = context.Principal;
+            var oid = principal?.FindFirst("oid")?.Value;
+            var idtyp = principal?.FindFirst("idtyp")?.Value;
+            var scp = principal?.FindFirst("scp")?.Value;
+
+            if (string.IsNullOrEmpty(oid))
+            {
+                logger.LogWarning("JWT rejected: missing 'oid' claim.");
+                context.Fail("Token missing required 'oid' claim.");
+                return;
+            }
+            if (string.Equals(idtyp, "app", StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning("JWT rejected: idtyp=app (app-only token not permitted).");
+                context.Fail("App-only tokens are not permitted; a delegated user token is required.");
+                return;
+            }
+            if (string.IsNullOrEmpty(scp) || !scp.Split(' ').Contains("access_as_user"))
+            {
+                logger.LogWarning("JWT rejected: missing or invalid 'scp' claim (expected 'access_as_user').");
+                context.Fail("Token missing required 'access_as_user' delegated scope.");
+                return;
+            }
+        };
+    },
+    configureMicrosoftIdentityOptions: builder.Configuration.GetSection("AzureAd").Bind,
+    jwtBearerScheme: JwtBearerDefaults.AuthenticationScheme);
 
 builder.Services.AddAuthorization(options =>
 {
     // Remove global fallback to allow the Bot to access /mcp/stream anonymously
     // options.FallbackPolicy = options.DefaultPolicy; 
+
+    // Required by MCP endpoints: delegated user token only (JwtBearer scheme), with an 'oid' claim.
+    options.AddPolicy("McpUser", policy =>
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
+              .RequireAuthenticatedUser()
+              .RequireClaim("oid"));
 });
 
 // Services
@@ -228,8 +282,8 @@ app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
 //    return Results.Content(html, "text/html; charset=utf-8");
 
 //}).RequireAuthorization();
-// Open Endpoint (Bot only)
-app.MapMcp("/mcp/stream").AllowAnonymous();
+// MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
+app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
 
 app.Run();
