@@ -68,27 +68,11 @@ authBuilder.AddMicrosoftIdentityWebApi(
             var logger = context.HttpContext.RequestServices
                 .GetRequiredService<ILoggerFactory>()
                 .CreateLogger("Auth");
-            var principal = context.Principal;
-            var oid = principal?.FindFirst("oid")?.Value;
-            var idtyp = principal?.FindFirst("idtyp")?.Value;
-            var scp = principal?.FindFirst("scp")?.Value;
 
-            if (string.IsNullOrEmpty(oid))
+            if (!TokenValidationRules.IsAcceptable(context.Principal, out var failureReason))
             {
-                logger.LogWarning("JWT rejected: missing 'oid' claim.");
-                context.Fail("Token missing required 'oid' claim.");
-                return;
-            }
-            if (string.Equals(idtyp, "app", StringComparison.OrdinalIgnoreCase))
-            {
-                logger.LogWarning("JWT rejected: idtyp=app (app-only token not permitted).");
-                context.Fail("App-only tokens are not permitted; a delegated user token is required.");
-                return;
-            }
-            if (string.IsNullOrEmpty(scp) || !scp.Split(' ').Contains("access_as_user"))
-            {
-                logger.LogWarning("JWT rejected: missing or invalid 'scp' claim (expected 'access_as_user').");
-                context.Fail("Token missing required 'access_as_user' delegated scope.");
+                logger.LogWarning("JWT rejected: {Reason}", failureReason);
+                context.Fail(failureReason);
                 return;
             }
         };
@@ -271,6 +255,35 @@ app.Run();
 // ------------------------------------------------------------
 // 3. SERVICES
 // ------------------------------------------------------------
+
+// Pure predicate extracted from OnTokenValidated so it can be unit-tested without a real JwtBearer pipeline.
+public static class TokenValidationRules
+{
+    public static bool IsAcceptable(System.Security.Claims.ClaimsPrincipal? principal, out string failureReason)
+    {
+        var oid = principal?.FindFirst("oid")?.Value;
+        var idtyp = principal?.FindFirst("idtyp")?.Value;
+        var scp = principal?.FindFirst("scp")?.Value;
+
+        if (string.IsNullOrEmpty(oid))
+        {
+            failureReason = "Token missing required 'oid' claim.";
+            return false;
+        }
+        if (string.Equals(idtyp, "app", StringComparison.OrdinalIgnoreCase))
+        {
+            failureReason = "App-only tokens are not permitted; a delegated user token is required.";
+            return false;
+        }
+        if (string.IsNullOrEmpty(scp) || !scp.Split(' ').Contains("access_as_user"))
+        {
+            failureReason = "Token missing required 'access_as_user' delegated scope.";
+            return false;
+        }
+        failureReason = "";
+        return true;
+    }
+}
 
 // Caller identity extracted from the validated delegated user token (see Stage 1 "McpUser" policy).
 public sealed record CallerContext(string Oid, string? Upn, string? Name);
@@ -962,6 +975,18 @@ public sealed class SharePointClient
     private async Task EnsureSuccess(HttpResponseMessage r, string u) { if (!r.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {r.StatusCode} for {u}"); }
 }
 
+// BasePermissions.Low bit parsing, extracted so it can be unit-tested without a live SharePoint call.
+public static class BasePermissionsParser
+{
+    private const ulong ViewListItems = 1; // BasePermissions Low bit 0
+
+    public static bool CanViewListItems(string? low)
+    {
+        if (string.IsNullOrEmpty(low) || !ulong.TryParse(low, out var lowValue)) return false;
+        return (lowValue & ViewListItems) == ViewListItems;
+    }
+}
+
 public sealed class SharePointService
 {
     private readonly SharePointClient _client;
@@ -988,10 +1013,7 @@ public sealed class SharePointService
                     return false;
 
             var low = lowEl.ValueKind == JsonValueKind.String ? lowEl.GetString() : lowEl.ToString();
-            if (string.IsNullOrEmpty(low) || !ulong.TryParse(low, out var lowValue)) return false;
-
-            const ulong ViewListItems = 1; // BasePermissions Low bit 0
-            return (lowValue & ViewListItems) == ViewListItems;
+            return BasePermissionsParser.CanViewListItems(low);
         }
         catch (Exception ex)
         {

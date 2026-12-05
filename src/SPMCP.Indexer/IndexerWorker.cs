@@ -32,21 +32,22 @@ public class IndexerWorker : BackgroundService
     }
 
     // Stage 6 safety guard: refuse to start if the crawl root overlaps the secured (never-to-be-indexed) site.
-    private bool CrawlRootOverlapsSecureSite()
+    // Static + pure so it is unit-testable without constructing the whole worker (which needs a live BertEngine).
+    public static bool CrawlRootOverlapsSecureSite(string? siteUrl, string? secureSiteUrl)
     {
-        var siteUrl = _opt.SiteUrl?.TrimEnd('/') ?? "";
-        var secureSiteUrl = _opt.SecureSiteUrl?.TrimEnd('/') ?? "";
-        if (string.IsNullOrEmpty(secureSiteUrl)) return false;
+        var site = siteUrl?.TrimEnd('/') ?? "";
+        var secure = secureSiteUrl?.TrimEnd('/') ?? "";
+        if (string.IsNullOrEmpty(secure)) return false;
 
-        var siteRoot = siteUrl + "/";
-        var secureRoot = secureSiteUrl + "/";
+        var siteRoot = site + "/";
+        var secureRoot = secure + "/";
         return siteRoot.StartsWith(secureRoot, StringComparison.OrdinalIgnoreCase)
             || secureRoot.StartsWith(siteRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (CrawlRootOverlapsSecureSite())
+        if (CrawlRootOverlapsSecureSite(_opt.SiteUrl, _opt.SecureSiteUrl))
         {
             _log.LogCritical("Indexer refuses to start: SiteUrl overlaps SecureSiteUrl");
             _lifetime.StopApplication();

@@ -51,7 +51,7 @@ Notes/ambiguous-decision log:
 
 ## Stage 4 — configuration extraction
 
-Status: **done**. Commit (this stage).
+Status: **done**. Commit `63fc6d5`.
 
 Files changed:
 - `src/SPMCP.Server/Program.cs`:
@@ -72,7 +72,7 @@ Notes/ambiguous-decision log:
 
 ## Stage 5 — SharePoint permission gate (code only, untested)
 
-Status: **done**. Commit (this stage).
+Status: **done**. Commit `8fb1a01`.
 
 Files changed:
 - `src/SPMCP.Server/Program.cs`:
@@ -89,7 +89,7 @@ Notes/ambiguous-decision log:
 
 ## Stage 6 — Indexer safety guard
 
-Status: **done**. Commit (this stage).
+Status: **done**. Commit `c264d64`.
 
 Files changed:
 - `src/SPMCP.Indexer/Program.cs` — bound `cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? ""` (previously declared on `SharePointOptions` but never set from configuration).
@@ -99,4 +99,27 @@ Files changed:
 Notes/ambiguous-decision log:
 - `StopApplication()` (graceful host shutdown) was used rather than `Environment.Exit`, since it is the standard .NET generic-host way for a `BackgroundService` to stop the whole process; not explicitly named in the spec but it's the smallest idiomatic way to "stop the host".
 - No code change was made to the Indexer's embedding, chunking, or crawl logic (per the global rules) — the guard only gates whether `ExecuteAsync`'s existing loop ever runs.
+
+## Stage 7 — unit tests
+
+Status: **done**. Commit (this stage).
+
+Files changed:
+- `src/SPMCP.Server/Program.cs`:
+  - Extracted the `OnTokenValidated` oid/idtyp/scp predicate (added in Stage 1) into a new pure static class `TokenValidationRules.IsAcceptable(ClaimsPrincipal? principal, out string failureReason)`. `OnTokenValidated` now just calls this method and logs `failureReason` on rejection. Behavior unchanged — same three checks, same order, same log message content.
+  - Extracted the `BasePermissions.Low` bit-0 check (added in Stage 5's `SharePointService.UserCanReadAsync`) into a new pure static class `BasePermissionsParser.CanViewListItems(string? low)`. `UserCanReadAsync` now parses the `Low` value out of the JSON response exactly as before, then delegates the bit check to this helper. Behavior unchanged.
+- `src/SPMCP.Indexer/IndexerWorker.cs`: changed the private instance method `CrawlRootOverlapsSecureSite()` (added in Stage 6) to a `public static bool CrawlRootOverlapsSecureSite(string? siteUrl, string? secureSiteUrl)` taking its two inputs as parameters instead of reading `_opt` directly. `ExecuteAsync` now calls `CrawlRootOverlapsSecureSite(_opt.SiteUrl, _opt.SecureSiteUrl)`. Same normalization/prefix logic, unchanged behavior.
+- `SPMCP.sln` — added new project `tests/SPMCP.Tests/SPMCP.Tests.csproj` (via `dotnet sln add`).
+- `tests/SPMCP.Tests/SPMCP.Tests.csproj` — new xunit test project (`dotnet new xunit`), `TargetFramework` corrected to `net8.0` to match the other two projects (template default was `net9.0`), with `ProjectReference`s to `SPMCP.Server\SPMCP.csproj` and `SPMCP.Indexer\SPMCP.Indexer.csproj`, plus a `FrameworkReference` to `Microsoft.AspNetCore.App` (needed for `IMemoryCache`/`IOptions<T>` in the test project itself; not a NuGet package, so not a package-reference change). No package versions were changed from the template defaults (`xunit` 2.9.2, `Microsoft.NET.Test.Sdk` 17.12.0, `coverlet.collector` 6.0.2), per the global rule allowing `xunit`/`Microsoft.NET.Test.Sdk` to be added for the test project.
+- New test files, 22 tests total, all passing (`dotnet test`, 0 failed):
+  - `TokenValidationRulesTests.cs` (4 tests): rejects missing `oid`; rejects `idtyp == "app"`; rejects missing/non-matching `scp`; accepts a valid user principal (`oid` + `idtyp="user"` + `scp` containing `access_as_user`).
+  - `SecureLinkServiceTests.cs` (2 tests): `TryRetrieve` returns `false` for the wrong owner oid; returns `true` then `false` for the same oid (single-use), using a real `MemoryCache`. A code comment documents that **expiry is intentionally not tested** — `StoreData` hardcodes `TimeSpan.FromMinutes(5)` directly against `IMemoryCache` with no injectable clock, and adding one would be a behavioral refactor outside this stage's scope; the task spec explicitly allows skipping this with a note.
+  - `BasePermissionsParserTests.cs` (5 tests): `Low="1"` → can read; `Low="0"` → cannot; `null`/empty/non-numeric `Low` → cannot (fail-safe); a `Low` value with another bit set but bit 0 clear is still "cannot view" (demonstrating only bit 0 / `ViewListItems` is checked — there is no separate "High" input to this helper, since the production code only ever reads `Low`).
+  - `ConfigLoginNameMapperTests.cs` (5 tests): `ahmed@contoso.com` with `contoso.com → CONTOSO` mapping yields `i:0#.w|CONTOSO\ahmed`; an unknown domain yields `null`; `null`/empty/malformed (`no-at-sign`) UPNs yield `null`.
+  - `IndexerOverlapGuardTests.cs` (5 tests): empty `SecureSiteUrl` never overlaps (both `""` and `null`); identical site URLs overlap; a secure site nested under the crawl root overlaps; a crawl root nested under the secure site overlaps; two unrelated sibling sites do not overlap.
+
+Notes/ambiguous-decision log:
+- The three extractions above (`TokenValidationRules`, `BasePermissionsParser`, static `CrawlRootOverlapsSecureSite`) are the only production-code changes in this stage. Each is a pure, behavior-preserving "lift the existing logic into a directly-callable method" change made solely to allow the specified tests to run without a live JWT pipeline, a live SharePoint call, or constructing a full `IndexerWorker` (which otherwise transitively requires a working `BertEngine`/`model.onnx`, absent in this checkout). No logic, ordering, or return values were altered.
+- `Microsoft.Extensions.Caching.Memory` and `Microsoft.Extensions.Options` types used by the test project come from the ASP.NET Core shared framework already referenced by `SPMCP.Server` — added via `<FrameworkReference Include="Microsoft.AspNetCore.App" />` in the test `.csproj`, not a NuGet package, so this is not treated as a "package addition" beyond the explicitly authorized xunit/test-SDK packages.
+- `dotnet new xunit` defaulted the new project's `TargetFramework` to `net9.0` (the SDK installed is 9.0.321); changed to `net8.0` to match `SPMCP.csproj`/`SPMCP.Indexer.csproj` and avoid introducing a second target framework into the solution.
 
