@@ -123,3 +123,74 @@ Notes/ambiguous-decision log:
 - `Microsoft.Extensions.Caching.Memory` and `Microsoft.Extensions.Options` types used by the test project come from the ASP.NET Core shared framework already referenced by `SPMCP.Server` — added via `<FrameworkReference Include="Microsoft.AspNetCore.App" />` in the test `.csproj`, not a NuGet package, so this is not treated as a "package addition" beyond the explicitly authorized xunit/test-SDK packages.
 - `dotnet new xunit` defaulted the new project's `TargetFramework` to `net9.0` (the SDK installed is 9.0.321); changed to `net8.0` to match `SPMCP.csproj`/`SPMCP.Indexer.csproj` and avoid introducing a second target framework into the solution.
 
+## Stage 8 — morning report (final)
+
+Status: **done**. Commit `1d5e15e`.
+
+### Per-stage status
+
+| Stage | Status | Commit |
+|---|---|---|
+| 0 — baseline | done | `88a2b27` |
+| 1 — user-token authentication | done | `4416e57` |
+| 2 — caller context | done | `ca92742` |
+| 3 — owner-bound single-use secure links | done | `6e4a2b9` |
+| 4 — configuration extraction | done | `63fc6d5` |
+| 5 — SharePoint permission gate (code only, untested) | done | `8fb1a01` |
+| 6 — Indexer safety guard | done | `c264d64` |
+| 7 — unit tests | done | `128bc8c` |
+| 8 — morning report | done | (this commit) |
+
+No stage failed, so the build-gate retry/revert path (3 retries → `git checkout -- .` / `git clean -fd` → document → move on) was never exercised. Every stage built clean on the first `dotnet build SPMCP.sln -c Release` attempt.
+
+### Files changed per stage
+
+- **Stage 0**: `MORNING_REPORT.md` (created).
+- **Stage 1**: `src/SPMCP.Server/Program.cs`, `src/SPMCP.Server/appsettings.example.json`.
+- **Stage 2**: `src/SPMCP.Server/Program.cs`.
+- **Stage 3**: `src/SPMCP.Server/Program.cs`.
+- **Stage 4**: `src/SPMCP.Server/Program.cs`, `src/SPMCP.Server/appsettings.example.json`.
+- **Stage 5**: `src/SPMCP.Server/Program.cs`, `src/SPMCP.Server/appsettings.example.json`.
+- **Stage 6**: `src/SPMCP.Indexer/Program.cs`, `src/SPMCP.Indexer/IndexerWorker.cs`, `src/SPMCP.Indexer/appsettings.example.json`.
+- **Stage 7**: `src/SPMCP.Server/Program.cs`, `src/SPMCP.Indexer/IndexerWorker.cs`, `SPMCP.sln`, `tests/SPMCP.Tests/*` (new project).
+- **Stage 8**: `MORNING_REPORT.md` (this section).
+
+Real `appsettings.json`/`appsettings.Development.json` files were never read, created, or modified at any stage — only the `.example.json` files changed, as required.
+
+### Manual test plan for Monday (none of this was run overnight — no network/SharePoint/Qdrant/Entra access was used)
+
+1. **Connector switch to Entra SSO, scope `access_as_user`**: Update the MCP connector's auth config to use the delegated OAuth flow against this app registration, requesting the `access_as_user` scope. Confirm the connector can complete the authorize/token exchange and that outbound calls to `/mcp/stream` carry a Bearer token.
+2. **401 without token**: Call `/mcp/stream` with no `Authorization` header → expect `401`.
+3. **401 with app-only token**: Acquire a client-credentials (app-only) token for the same app registration and call `/mcp/stream` with it → expect `401` (rejected by `TokenValidationRules.IsAcceptable` for `idtyp == "app"`), and a Warning log line showing the rejection reason.
+4. **User A reveal → link → 200 then 403**: As a signed-in delegated user A with SharePoint read access to a secured document, call the reveal tool; confirm a `secure_link` URL is returned. Open that URL in A's authenticated browser session → expect `200` and the rendered content, with an `[VIEW] oid=... linkId=...` Information log line. Reload/re-open the same URL a second time → expect `403 Not authorised for this link` (single-use already consumed) — confirm via the `TryRetrieve` single-use behavior already covered by the automated `SecureLinkServiceTests`.
+5. **User B → 403**: As a different signed-in user B (not the link's owner), open user A's still-unused secure-view link before A opens it → expect `403 Not authorised for this link` (owner-oid mismatch), not `200`.
+6. **User without SharePoint read → deny message**: As a delegated user whose Entra identity maps to a SharePoint login (via `ILoginNameMapper`) that does **not** have read access to the target document library/site, call the reveal tool → expect `{ ok = false, error = "You do not have permission to view the original document" }` and a Warning log line `[DENY] oid=... file=...` (Stage 5's `UserCanReadAsync` gate). Also manually test the "identity could not be mapped" path: a user whose UPN domain is not present in `Spmcp:UpnDomainToNetbios` → expect `{ ok = false, error = "Caller identity could not be mapped to SharePoint" }`.
+7. **Indexer refuses to start with overlapping config**: Set `SP:SiteUrl` and `SP:SecureSiteUrl` (or their `Spmcp:*` equivalents feeding `SharePointOptions`) to overlapping values (equal, or one a sub-path of the other) in a real (non-`.example`) Indexer config, start the Indexer, and confirm it logs `Critical: Indexer refuses to start: SiteUrl overlaps SecureSiteUrl` and the host stops without ever starting a crawl loop. Then confirm normal startup (with non-overlapping values) logs `Crawl root: {SiteUrl}; excluded: {SecureSiteUrl}` and proceeds as before.
+
+None of the above were exercised automatically — they all require live Entra/SharePoint/Qdrant endpoints, which this overnight task was explicitly forbidden from contacting.
+
+### Observed, not changed
+
+- **Orphaned `Masking:Key`/`Masking:IV` keys** in `src/SPMCP.Server/appsettings.example.json`: `DataMaskingService`, the only consumer, was deleted in Stage 3 (it was a no-op passthrough even before deletion). These keys are now dead configuration. Not removed because no stage authorized deleting config keys outright; flagging here for a future cleanup task.
+- **Stage 4's `SP:*` vs `Spmcp:*` precedence**: `SharePointOptions`'s configure block still lets `SP:SiteUrl`/`SP:SecureSiteUrl`/etc. override the `Spmcp:*`-sourced defaults if both are present in configuration. This dual-source behavior pre-dates this task (Stage 4 only replaced the *hardcoded literal* fallback, not the override mechanism) — worth revisiting so there is exactly one source of truth, not two with implicit precedence.
+- **`SharePointService.GetCurrentUserAsync`** still returns the literal string `"User Check OK"` rather than calling SharePoint — unrelated to this task's stages, not touched.
+- **Branch name assumption**: the task's Stage 8 instructions say `git log --oneline main..feature/per-user-auth`, but this repository's default branch is `master`, not `main` (confirmed via `git branch --list` — no `main` branch exists). The equivalent command actually run was `git log --oneline master..feature/per-user-auth` (output below). Flagged here rather than silently substituting without a note, per the "ambiguous → smallest change + note" rule.
+- **Program.cs lines ~79-88's original hardcoded fallbacks**: an earlier (pre-overnight-task) session turn said "Do NOT touch Program.cs lines 79–88; those hardcoded fallbacks will be moved to configuration in a later, separate task." This overnight task's Stage 4 ("Replace the hardcoded fallbacks at Program.cs ~79-88 ... with reads from this options object") is exactly that promised later, separate task — not a conflict. Noted here only for traceability.
+- **Stage 5's SharePoint REST shape is unverified against a live tenant** (code-only, per spec) — the `d.*`-wrapped vs. unwrapped `GetUserEffectivePermissions` parsing fallback is based on documented SharePoint REST conventions, not a live response capture. Flag for manual verification per the test plan above.
+
+### `git log --oneline master..feature/per-user-auth`
+
+```
+128bc8c stage 7: unit tests
+c264d64 stage 6: Indexer safety guard (refuse overlapping crawl/secure site)
+8fb1a01 stage 5: SharePoint permission gate (code only, untested)
+63fc6d5 stage 4: configuration extraction (SpmcpServerOptions)
+6e4a2b9 stage 3: owner-bound single-use secure links (remove fake masking)
+ca92742 stage 2: caller context (ICallerContextProvider wired into SharePointTools)
+4416e57 stage 1: user-token authentication (JwtBearer McpUser policy on /mcp/stream)
+88a2b27 stage 0: baseline report
+```
+
+(The task spec said `main..feature/per-user-auth`; this repo's branch is `master`, not `main` — see "Observed, not changed" above.)
+
+
