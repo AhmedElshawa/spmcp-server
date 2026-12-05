@@ -33,7 +33,7 @@ Files changed:
 
 ## Stage 3 — owner-bound single-use links
 
-Status: **done**. Commit (pending).
+Status: **done**. Commit `6e4a2b9`.
 
 Files changed:
 - `src/SPMCP.Server/Program.cs`:
@@ -48,3 +48,25 @@ Notes/ambiguous-decision log:
 - Also deleted a second, unrelated piece of dead code: a fully commented-out earlier draft of `RevealOriginalAsync` (the `//[McpServerTool...]` block immediately above the live method). It was directly adjacent to the method this stage modifies and already non-functional (commented out); removing it avoided leaving stale code referencing the just-deleted `StoreData(string)` overload in a comment. Logged here per the "no refactors outside listed stages" rule, since it was not explicitly named by line number in the Stage 3 instructions.
 - The instructions said "return `Results.StatusCode(403)` with body ...". `Results.StatusCode(int)` in ASP.NET Core minimal APIs does not accept a body parameter, so the smallest change that satisfies "403 status + exact body text" was `Results.Content(text, "text/plain", statusCode: 403)`.
 - `DataMaskingService`'s `Mask`/`Unmask` were literal no-op passthroughs (confirmed in the earlier read-only audit) and are not called anywhere else in the codebase (`sp_retrieve`/`sp_download`/`sp_list_files`/`sp_diag` never called `Mask`), so removing them has no behavioral effect beyond removing the (already-fake) `sp_unmask` tool.
+
+## Stage 4 — configuration extraction
+
+Status: **done**. Commit (this stage).
+
+Files changed:
+- `src/SPMCP.Server/Program.cs`:
+  - Added `SpmcpServerOptions` (section `"Spmcp"`): `PublicUrl`, `MaskedSiteUrl`, `SecureSiteUrl`, `QdrantHost`, `QdrantPort` (1-65535), `QdrantCollection`, `EmbeddingDimension` (int), `SecurePathPrefix`, all `[Required]`/`[Range]`-annotated. Registered with `AddOptions<SpmcpServerOptions>().Bind(...).ValidateDataAnnotations().ValidateOnStart()` so any missing/invalid key throws a clear message at startup — no silent fallback to a literal value remains.
+  - Replaced the hardcoded fallback literals in the `SharePointOptions` configure block (`"http://sharepoint/sites/public-masked"`, `"http://sharepoint/sites/secure-vault"`, the real `https://shawamcpweb.italynorth.cloudapp.azure.com` hostname) with reads from `SpmcpServerOptions` (`MaskedSiteUrl`/`SecureSiteUrl`/`PublicUrl`), via a `.Configure<IOptions<SpmcpServerOptions>>(...)` overload (`SP:*` config keys still take precedence when explicitly set; `Spmcp:*` is now the validated source of truth instead of an in-code literal).
+  - `BertEngine`: `EmbeddingsSize` changed from a hardcoded `private const int = 768` to a `private readonly int` set from a new constructor parameter `embeddingDimension`; the DI factory now resolves it from `SpmcpServerOptions.EmbeddingDimension`.
+  - `QdrantClient` singleton factory: replaced hardcoded `host: "localhost", port: 6334` with `SpmcpServerOptions.QdrantHost`/`QdrantPort`.
+  - `RetrievalService`: injected `IOptions<SpmcpServerOptions>`; `SearchVectorsAsync`'s hardcoded `const string COLLECTION_NAME = "sharepoint_docs"` now reads `_spmcp.QdrantCollection` (in scope because `QdrantCollection` was an explicitly requested property on the new options class).
+  - `SharePointTools`: injected `IOptions<SpmcpServerOptions>`; the `/secure-view/{id}` literal used when building the reveal link now reads `SecurePathPrefix` instead of being hardcoded.
+  - Endpoint mapping: `app.MapGet("/secure-view/{id}", ...)` changed to `app.MapGet($"/{securePathPrefix}/{{id}}", ...)`, reading the same `SpmcpServerOptions.SecurePathPrefix` once from `app.Services` right after `builder.Build()`, so the link URL built in `RevealOriginalAsync` and the route actually mapped always agree.
+- `src/SPMCP.Server/appsettings.example.json` — added a `"Spmcp"` section with placeholder/default values (`EmbeddingDimension: 768`, `QdrantCollection: "sharepoint_docs"`, `QdrantHost: "localhost"`, `QdrantPort: 6334`, `SecurePathPrefix: "/secure-view"`, plus the three URL placeholders) and a `"_Comment"` explaining the `SP:*` vs `Spmcp:*` precedence.
+
+Notes/ambiguous-decision log:
+- The Stage 4 spec named only "the hardcoded fallbacks at Program.cs ~79-88 and EmbeddingsSize" as replacement targets, but also explicitly listed `QdrantHost`, `QdrantPort`, and `QdrantCollection` as properties on the new options class — wiring the `QdrantClient` factory and the `COLLECTION_NAME` constant to those properties was treated as in-scope, since otherwise those properties would be unused.
+- `SecurePathPrefix` had no existing configuration concept to replace; it was used to parametrize the previously-hardcoded `"/secure-view"` literal (both the route mapping and the link-building code), keeping the two in sync. Treated as the smallest interpretation that gives the property a real effect.
+- `Masking:Key`/`Masking:IV` in `appsettings.example.json` are now orphaned (the `DataMaskingService` that read them was deleted in Stage 3) — left as-is since removing config keys was not requested in any listed stage; see "Observed, not changed" in the final report.
+- Did not touch the commented-out dead `COLLECTION_NAME` reference inside the disabled `//` block above the live `SearchVectorsAsync` method (not reachable code, out of scope for this stage).
+

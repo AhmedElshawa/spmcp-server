@@ -24,6 +24,7 @@ using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Server;
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -107,6 +108,13 @@ builder.Services.AddAuthorization(options =>
               .RequireClaim("oid"));
 });
 
+// Config: "Spmcp" section — validated at startup; a missing/invalid key throws immediately with a
+// clear message instead of silently falling back to a hardcoded value (see SpmcpServerOptions above).
+builder.Services.AddOptions<SpmcpServerOptions>()
+    .Bind(builder.Configuration.GetSection("Spmcp"))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
 // Services
 builder.Services.AddSingleton<SecureLinkService>();
 builder.Services.AddSingleton<RetrievalService>();
@@ -125,22 +133,23 @@ builder.Services.AddSingleton<BertEngine>(sp =>
         Console.WriteLine("⚠️ AI Model missing. Semantic Reranking DISABLED.");
         return null!;
     }
-    return new BertEngine(modelPath, vocabPath);
+    var embeddingDimension = sp.GetRequiredService<IOptions<SpmcpServerOptions>>().Value.EmbeddingDimension;
+    return new BertEngine(modelPath, vocabPath, embeddingDimension);
 });
 
 builder.Services.AddSingleton<Qdrant.Client.QdrantClient>(sp =>
 {
-    // These values should be read from appsettings.json if possible, 
-    // but for simplicity, hardcode the connection to your Docker container:
-    return new Qdrant.Client.QdrantClient(host: "localhost", port: 6334);
+    var spmcp = sp.GetRequiredService<IOptions<SpmcpServerOptions>>().Value;
+    return new Qdrant.Client.QdrantClient(host: spmcp.QdrantHost, port: spmcp.QdrantPort);
 });
 // Config
-builder.Services.AddOptions<SharePointOptions>().Configure(cfg =>
+builder.Services.AddOptions<SharePointOptions>().Configure<IOptions<SpmcpServerOptions>>((cfg, spmcpOpt) =>
 {
     var c = builder.Configuration;
-    cfg.SiteUrl = c["SP:SiteUrl"] ?? "http://sharepoint/sites/public-masked";
-    cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? "http://sharepoint/sites/secure-vault";
-    cfg.PublicUrl = c["SP:PublicUrl"] ?? "https://shawamcpweb.italynorth.cloudapp.azure.com";
+    var spmcp = spmcpOpt.Value;
+    cfg.SiteUrl = c["SP:SiteUrl"] ?? spmcp.MaskedSiteUrl;
+    cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? spmcp.SecureSiteUrl;
+    cfg.PublicUrl = c["SP:PublicUrl"] ?? spmcp.PublicUrl;
     cfg.Domain = c["SP:Domain"];
     cfg.Username = c["SP:Username"];
     cfg.Password = c["SP:Password"];
@@ -171,6 +180,8 @@ builder.Services.AddMcpServer()
 
 var app = builder.Build();
 
+var securePathPrefix = app.Services.GetRequiredService<IOptions<SpmcpServerOptions>>().Value.SecurePathPrefix.Trim('/');
+
 // ------------------------------------------------------------
 // 2. ENDPOINTS
 // ------------------------------------------------------------
@@ -179,7 +190,7 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/secure-view/{id}", (string id, HttpContext http, SecureLinkService secureService, ILoggerFactory loggerFactory) =>
+app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLinkService secureService, ILoggerFactory loggerFactory) =>
 {
     var logger = loggerFactory.CreateLogger("SecureView");
     var oid = http.User.FindFirst("oid")?.Value;
@@ -346,10 +357,11 @@ public class RetrievalService
     private readonly BertEngine? _bert;
     private readonly Qdrant.Client.QdrantClient _qdrant;
     private readonly SharePointOptions _opt;
+    private readonly SpmcpServerOptions _spmcp;
     private readonly ILogger<RetrievalService> _log;
 
-    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, ILogger<RetrievalService> log)
-    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _log = log; }
+    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcpOpt, ILogger<RetrievalService> log)
+    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _spmcp = spmcpOpt.Value; _log = log; }
 
     public async Task<IReadOnlyList<Passage>> RetrieveAsync(string question, string libraryTitle, int topDocs, int topPassages, CancellationToken ct)
     {
@@ -479,7 +491,7 @@ public class RetrievalService
     //}
     private async Task<List<SpFileInfo>> SearchVectorsAsync(float[] queryVector, int limit, CancellationToken ct)
     {
-        const string COLLECTION_NAME = "sharepoint_docs";
+        var COLLECTION_NAME = _spmcp.QdrantCollection;
         try
         {
             // 1. Execute Search
@@ -611,11 +623,12 @@ public sealed class SharePointTools
     private readonly SharePointService _sp;
     private readonly SecureLinkService _secureLink;
     private readonly IOptions<SharePointOptions> _opt;
+    private readonly IOptions<SpmcpServerOptions> _spmcp;
     private readonly ILogger<SharePointTools> _log;
     private readonly ICallerContextProvider _caller;
 
-    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log, ICallerContextProvider caller)
-    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _log = log; _caller = caller; }
+    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcp, ILogger<SharePointTools> log, ICallerContextProvider caller)
+    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _spmcp = spmcp; _log = log; _caller = caller; }
 
 
     // Helper to sanitize and format the URL correctly
@@ -696,7 +709,7 @@ public sealed class SharePointTools
             var id = _secureLink.StoreData(displayText, caller.Oid, secureFullUrl);
 
             // 5. Return the Link
-            var url = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}";
+            var url = $"{_opt.Value.PublicUrl.TrimEnd('/')}/{_spmcp.Value.SecurePathPrefix.Trim('/')}/{id}";
             _log.LogInformation("[REVEAL] oid={Oid} upn={Upn} file={Url} linkId={Id}", caller.Oid, caller.Upn, secureFullUrl, id);
             return new { ok = true, message = "Secure content retrieved.", secure_link = url };
         }
@@ -825,6 +838,20 @@ public sealed class SharePointTools
 // 6. SHAREPOINT SERVICE (Fixed JSON & Digest)
 // ------------------------------------------------------------
 public sealed class SharePointOptions { public string SiteUrl { get; set; } = ""; public string SecureSiteUrl { get; set; } = ""; public string? PublicUrl { get; set; } public string? Domain { get; set; } public string? Username { get; set; } public string? Password { get; set; } public string DefaultLibraryTitle { get; set; } = "Documents"; }
+
+// Configuration section "Spmcp": validated at startup (ValidateDataAnnotations + ValidateOnStart) so a
+// missing key fails fast with a clear message instead of silently falling back to a hardcoded value.
+public sealed class SpmcpServerOptions
+{
+    [Required] public string PublicUrl { get; set; } = "";
+    [Required] public string MaskedSiteUrl { get; set; } = "";
+    [Required] public string SecureSiteUrl { get; set; } = "";
+    [Required] public string QdrantHost { get; set; } = "";
+    [Range(1, 65535)] public int QdrantPort { get; set; }
+    [Required] public string QdrantCollection { get; set; } = "";
+    [Range(1, int.MaxValue)] public int EmbeddingDimension { get; set; }
+    [Required] public string SecurePathPrefix { get; set; } = "/secure-view";
+}
 
 public sealed class SharePointClient
 {
@@ -1020,10 +1047,11 @@ public class BertEngine
     private readonly BertTokenizer _tokenizer;
     private readonly PredictionEngine<BertInput, BertOutput> _predictionEngine;
     private readonly object _lock = new object();
-    private const int EmbeddingsSize = 768;
+    private readonly int EmbeddingsSize;
 
-    public BertEngine(string modelPath, string vocabPath)
+    public BertEngine(string modelPath, string vocabPath, int embeddingDimension)
     {
+        EmbeddingsSize = embeddingDimension;
         _mlContext = new MLContext();
         _tokenizer = BertTokenizer.Create(vocabPath);
         var pipeline = _mlContext.Transforms.ApplyOnnxModel(modelFile: modelPath, outputColumnNames: new[] { "last_hidden_state" }, inputColumnNames: new[] { "input_ids", "attention_mask" });
