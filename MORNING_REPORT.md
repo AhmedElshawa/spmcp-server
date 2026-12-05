@@ -87,3 +87,16 @@ Notes/ambiguous-decision log:
 - `fileServerRelativeUrl` is derived from `secureFullUrl` via `new Uri(secureFullUrl).AbsolutePath` — the spec's parameter name implies a server-relative path, and this is the smallest way to get one from the full URL already computed earlier in the method.
 - Any failure in `UserCanReadAsync` (HTTP error, unexpected JSON shape) returns `false` (deny), not an exception — fails closed rather than silently granting access on an unexpected response.
 
+## Stage 6 — Indexer safety guard
+
+Status: **done**. Commit (this stage).
+
+Files changed:
+- `src/SPMCP.Indexer/Program.cs` — bound `cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? ""` (previously declared on `SharePointOptions` but never set from configuration).
+- `src/SPMCP.Indexer/IndexerWorker.cs` — constructor now also takes `IOptions<SharePointOptions>` and `IHostApplicationLifetime`. Added `CrawlRootOverlapsSecureSite()`: returns `false` if `SecureSiteUrl` is empty; otherwise normalizes both URLs to a trailing-slash root and returns `true` if either is a prefix of the other (covers equal, sub-site, and parent-site overlap in both directions). At the top of `ExecuteAsync`: if overlapping, logs Critical `"Indexer refuses to start: SiteUrl overlaps SecureSiteUrl"`, calls `IHostApplicationLifetime.StopApplication()`, and returns without crawling; otherwise logs Information `"Crawl root: {SiteUrl}; excluded: {SecureSiteUrl}"` before the existing startup log line.
+- `src/SPMCP.Indexer/appsettings.example.json` — added `SP:SecureSiteUrl` placeholder.
+
+Notes/ambiguous-decision log:
+- `StopApplication()` (graceful host shutdown) was used rather than `Environment.Exit`, since it is the standard .NET generic-host way for a `BackgroundService` to stop the whole process; not explicitly named in the spec but it's the smallest idiomatic way to "stop the host".
+- No code change was made to the Indexer's embedding, chunking, or crawl logic (per the global rules) — the guard only gates whether `ExecuteAsync`'s existing loop ever runs.
+

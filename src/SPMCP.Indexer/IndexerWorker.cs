@@ -13,13 +13,17 @@ public class IndexerWorker : BackgroundService
     private readonly ILogger<IndexerWorker> _log;
     private readonly QdrantClient _qdrant;
     private readonly string _libraryName;
+    private readonly SharePointOptions _opt;
+    private readonly IHostApplicationLifetime _lifetime;
     private const string COLLECTION = "sharepoint_docs";
 
-    public IndexerWorker(SharePointService sp, BertEngine bert, IConfiguration config, ILogger<IndexerWorker> log)
+    public IndexerWorker(SharePointService sp, BertEngine bert, IConfiguration config, IOptions<SharePointOptions> opt, IHostApplicationLifetime lifetime, ILogger<IndexerWorker> log)
     {
         _sp = sp;
         _bert = bert;
         _log = log;
+        _opt = opt.Value;
+        _lifetime = lifetime;
         _libraryName = config["SP:LibraryName"] ?? "Documents";
 
         var qHost = config["Qdrant:Host"] ?? "localhost";
@@ -27,8 +31,29 @@ public class IndexerWorker : BackgroundService
         _qdrant = new QdrantClient(host: qHost, port: qPort);
     }
 
+    // Stage 6 safety guard: refuse to start if the crawl root overlaps the secured (never-to-be-indexed) site.
+    private bool CrawlRootOverlapsSecureSite()
+    {
+        var siteUrl = _opt.SiteUrl?.TrimEnd('/') ?? "";
+        var secureSiteUrl = _opt.SecureSiteUrl?.TrimEnd('/') ?? "";
+        if (string.IsNullOrEmpty(secureSiteUrl)) return false;
+
+        var siteRoot = siteUrl + "/";
+        var secureRoot = secureSiteUrl + "/";
+        return siteRoot.StartsWith(secureRoot, StringComparison.OrdinalIgnoreCase)
+            || secureRoot.StartsWith(siteRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (CrawlRootOverlapsSecureSite())
+        {
+            _log.LogCritical("Indexer refuses to start: SiteUrl overlaps SecureSiteUrl");
+            _lifetime.StopApplication();
+            return;
+        }
+        _log.LogInformation("Crawl root: {SiteUrl}; excluded: {SecureSiteUrl}", _opt.SiteUrl, _opt.SecureSiteUrl);
+
         _log.LogInformation("🚀 Indexer Service Started.");
 
         // 1. Create Qdrant Collection if missing

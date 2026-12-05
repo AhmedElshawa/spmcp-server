@@ -11,6 +11,7 @@ var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddOptions<SharePointOptions>().Configure(cfg => {
     var c = builder.Configuration;
     cfg.SiteUrl = c["SP:SiteUrl"];
+    cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? "";
     cfg.Domain = c["SP:Domain"];
     cfg.Username = c["SP:Username"];
     cfg.Password = c["SP:Password"];
