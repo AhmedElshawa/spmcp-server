@@ -27,4 +27,8 @@
     <ProjectReference Include="..\..\src\SPMCP.Indexer\SPMCP.Indexer.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="Fixtures\**\*.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

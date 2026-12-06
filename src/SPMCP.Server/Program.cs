@@ -236,7 +236,7 @@ app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLi
                     <div class='content'>{formattedData}</div>
 
                     <p style='text-align: center; color: #9ca3af; margin-top: 40px; font-size: 12px; border-top: 1px solid #e5e7eb; padding-top: 20px;'>
-                        ACCESS ID: {Guid.NewGuid()} &bull; AUDIT LOGGED
+                        ACCESS ID: {WebUtility.HtmlEncode(id)} &bull; AUDIT LOGGED
                     </p>
                 </div>
             </body>
@@ -704,22 +704,9 @@ public sealed class SharePointTools
                 return new { ok = false, error = "File is not from the masked library." };
 
             var secureFullUrl = inputFullUrl.Replace(maskedSite, secureSite, StringComparison.OrdinalIgnoreCase);
-            _log.LogInformation($"[SHADOW] Downloading Secure Doc: {secureFullUrl}");
 
-            // 2. Download the FULL Secure Text
-            var fullSecureText = await _sp.DownloadTextAsync(secureFullUrl, _opt.Value.SecureSiteUrl, ct);
-
-            // 3. THE UPGRADE: Contextual Extraction
-            // If we have a context (e.g., "passport"), filter the text.
-            string displayText = fullSecureText;
-
-            if (!string.IsNullOrWhiteSpace(context))
-            {
-                displayText = ExtractRelevantSnippet(fullSecureText, context);
-                _log.LogInformation($"[SMART REVEAL] Extracted snippet for '{context}'");
-            }
-
-            // 4. Store the (Potentially Shortened) Data, bound to the calling user and single-use.
+            // 2. Permission gate — resolve the caller and check SharePoint read access BEFORE downloading
+            // any secure content, so a denied caller never causes the original document to be fetched.
             var caller = _caller.GetRequired();
 
             var spLogin = _loginMapper.MapUpnToLogin(caller.Upn);
@@ -737,6 +724,22 @@ public sealed class SharePointTools
                 return new { ok = false, error = "You do not have permission to view the original document" };
             }
 
+            _log.LogInformation($"[SHADOW] Downloading Secure Doc: {secureFullUrl}");
+
+            // 3. Download the FULL Secure Text
+            var fullSecureText = await _sp.DownloadTextAsync(secureFullUrl, _opt.Value.SecureSiteUrl, ct);
+
+            // 4. THE UPGRADE: Contextual Extraction
+            // If we have a context (e.g., "passport"), filter the text.
+            string displayText = fullSecureText;
+
+            if (!string.IsNullOrWhiteSpace(context))
+            {
+                displayText = ExtractRelevantSnippet(fullSecureText, context);
+                _log.LogInformation($"[SMART REVEAL] Extracted snippet for '{context}'");
+            }
+
+            // 5. Store the (Potentially Shortened) Data, bound to the calling user and single-use.
             var id = _secureLink.StoreData(displayText, caller.Oid, secureFullUrl);
 
             // 5. Return the Link
@@ -997,15 +1000,24 @@ public sealed class SharePointService
 
     // Stage 5 permission gate: GETs SharePoint's GetUserEffectivePermissions for a given file + SharePoint login
     // name, parses BasePermissions.Low, and returns true only if ViewListItems (bit 0, value 1) is set.
+    // Builds the GetUserEffectivePermissions REST URL. The file path is inserted literally inside the
+    // single-quoted OData literal (only "'" is escaped to "''", SharePoint's own literal-escaping
+    // convention) — it must NOT be URL-encoded, or GetFileByServerRelativeUrl fails to resolve paths
+    // containing spaces or other characters SharePoint expects verbatim. Only the @u login value,
+    // which is a query-string value, is passed through Uri.EscapeDataString.
+    public static string BuildUserEffectivePermissionsUrl(string secureSiteUrl, string fileServerRelativeUrl, string spLoginName)
+    {
+        var secureSite = secureSiteUrl.TrimEnd('/');
+        var literalPath = fileServerRelativeUrl.Replace("'", "''");
+        var loginEncoded = Uri.EscapeDataString(spLoginName);
+        return $"{secureSite}/_api/web/GetFileByServerRelativeUrl('{literalPath}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{loginEncoded}'";
+    }
+
     public async Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)
     {
         try
         {
-            var secureSite = _opt.Value.SecureSiteUrl.TrimEnd('/');
-            var segments = fileServerRelativeUrl.Split('/');
-            var safePath = string.Join("/", segments.Select(s => Uri.EscapeDataString(s)));
-            var loginEncoded = Uri.EscapeDataString(spLoginName);
-            var url = $"{secureSite}/_api/web/GetFileByServerRelativeUrl('{safePath}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{loginEncoded}'";
+            var url = BuildUserEffectivePermissionsUrl(_opt.Value.SecureSiteUrl, fileServerRelativeUrl, spLoginName);
 
             var doc = await _client.GetAsync(url, ct);
             if (!JsonHelpers.TryPath(doc.RootElement, "d.GetUserEffectivePermissions.Low", out var lowEl))
@@ -1083,7 +1095,7 @@ public sealed class SharePointService
     }
 }
 
-static class JsonHelpers { public static bool TryPath(JsonElement e, string p, out JsonElement r) { r = e; foreach (var s in p.Split('.')) if (r.ValueKind != JsonValueKind.Object || !r.TryGetProperty(s, out r)) return false; return true; } }
+public static class JsonHelpers { public static bool TryPath(JsonElement e, string p, out JsonElement r) { r = e; foreach (var s in p.Split('.')) if (r.ValueKind != JsonValueKind.Object || !r.TryGetProperty(s, out r)) return false; return true; } }
 public sealed record SpFileInfo(string Title, string Path, string ServerRelativeUrl);
 
 static class FileTextExtractor

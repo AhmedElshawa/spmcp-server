@@ -87,6 +87,20 @@ Notes/ambiguous-decision log:
 - `fileServerRelativeUrl` is derived from `secureFullUrl` via `new Uri(secureFullUrl).AbsolutePath` — the spec's parameter name implies a server-relative path, and this is the smallest way to get one from the full URL already computed earlier in the method.
 - Any failure in `UserCanReadAsync` (HTTP error, unexpected JSON shape) returns `false` (deny), not an exception — fails closed rather than silently granting access on an unexpected response.
 
+### Verified 2026-12-06
+
+The `GetUserEffectivePermissions` REST shape and URL form were confirmed against the lab (Stage 9):
+the `d.GetUserEffectivePermissions.Low`-wrapped `odata=verbose` shape is
+correct; the file path segment of `GetFileByServerRelativeUrl('...')` must be inserted literally
+(SharePoint-literal-escaped via `'` → `''`, not URL-encoded) or paths containing spaces fail to
+resolve. `BuildUserEffectivePermissionsUrl` was extracted and covered by fixture-backed tests
+(`tests/SPMCP.Tests/PermissionGateFixtureTests.cs`, fixture `GetUserEffectivePermissions.verbose.json`
+captured from the lab response). This supersedes the "unverified against a live tenant" flag below.
+
+**Deployment prerequisite**: the service account must hold **Enumerate Permissions** on the secure
+site collection, or `GetUserEffectivePermissions` calls will fail/deny for all callers regardless of
+their actual access.
+
 ## Stage 6 — Indexer safety guard
 
 Status: **done**. Commit `c264d64`.
