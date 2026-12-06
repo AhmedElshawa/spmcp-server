@@ -7,6 +7,7 @@
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
@@ -51,6 +52,14 @@ builder.Services.AddHttpContextAccessor();
 // Browser/cookie scheme (unchanged): used for the /secure-view interactive sign-in flow.
 var authBuilder = builder.Services.AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme);
 authBuilder.AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"));
+
+// Keep the OIDC-issued cookie principal's "oid" under the short v2.0 claim name (not remapped to
+// the long objectidentifier URI), matching the StoreData/TryRetrieve OwnerOid comparison below.
+// ClaimNames.FindOid still falls back to the long URI, so either form is tolerated regardless.
+builder.Services.Configure<OpenIdConnectOptions>(OpenIdConnectDefaults.AuthenticationScheme, o =>
+{
+    o.MapInboundClaims = false;
+});
 
 // API/token scheme (new): used by the MCP endpoint to authenticate the calling user via a
 // delegated access token instead of AllowAnonymous(). Registered alongside the cookie scheme
@@ -99,6 +108,8 @@ builder.Services.AddAuthorization(options =>
         policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
               .RequireAuthenticatedUser()
               .RequireClaim("oid"));
+
+    SecureViewAuthorizationPolicy.Apply(options);
 });
 
 // Config: "Spmcp" section — validated at startup; a missing/invalid key throws immediately with a
@@ -233,8 +244,11 @@ app.UseAuthorization();
 app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLinkService secureService, ILoggerFactory loggerFactory) =>
 {
     var logger = loggerFactory.CreateLogger("SecureView");
-    var oid = http.User.FindFirst("oid")?.Value;
-    if (string.IsNullOrEmpty(oid) || !secureService.TryRetrieve(id, oid, out var data))
+    // Authorization ("SecureViewUser" policy) already guarantees an authenticated principal here;
+    // this only decides whether that principal is the link's owner. ClaimNames.FindOid tolerates
+    // both the short "oid" name and the long objectidentifier URI.
+    var oid = ClaimNames.FindOid(http.User);
+    if (!SecureViewAccess.TryAuthorizeAndConsume(secureService, oid, id, out var data))
     {
         logger.LogWarning("[VIEW] denied linkId={Id} oid={Oid}", id, oid ?? "(none)");
         return Results.Content("Not authorised for this link", "text/plain", statusCode: StatusCodes.Status403Forbidden);
@@ -299,7 +313,7 @@ app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLi
 
     return Results.Content(html, "text/html; charset=utf-8");
 
-}).RequireAuthorization();
+}).RequireAuthorization(SecureViewAuthorizationPolicy.Name);
 
 // MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
 app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
@@ -310,6 +324,24 @@ app.Run();
 // ------------------------------------------------------------
 // 3. SERVICES
 // ------------------------------------------------------------
+
+// Extracted from the AddAuthorization lambda so the policy's schemes/requirements can be
+// asserted directly in a unit test without hosting the app.
+public static class SecureViewAuthorizationPolicy
+{
+    public const string Name = "SecureViewUser";
+
+    public static void Apply(Microsoft.AspNetCore.Authorization.AuthorizationOptions options)
+    {
+        // Required by /secure-view: browser sign-in only (Cookie + OpenIdConnect schemes). Listing
+        // both schemes explicitly makes the authorization middleware issue a Challenge on each when
+        // the request is unauthenticated, so the OpenIdConnect handler's 302 redirect to Entra
+        // sign-in wins instead of the Cookie handler's bare 401/403.
+        options.AddPolicy(Name, policy =>
+            policy.AddAuthenticationSchemes(CookieAuthenticationDefaults.AuthenticationScheme, OpenIdConnectDefaults.AuthenticationScheme)
+                  .RequireAuthenticatedUser());
+    }
+}
 
 // Tolerates both the short v2.0 Entra claim names and the long-form v1.0 claim URIs, since
 // options.MapInboundClaims = false (Stage 1 auth setup) means no automatic remapping occurs.
@@ -392,6 +424,18 @@ public sealed class CallerContextProvider : ICallerContextProvider
         var upn = user?.FindFirst("preferred_username")?.Value ?? ClaimNames.FindUpn(user);
         var name = user?.FindFirst("name")?.Value;
         return new CallerContext(oid, upn, name);
+    }
+}
+
+// Mirrors the /secure-view/{id} guard as a standalone, testable predicate: only retrieves (and
+// consumes) the single-use entry when the caller carries an oid claim; never calls TryRetrieve
+// (so the entry is never removed) when the principal has no oid.
+public static class SecureViewAccess
+{
+    public static bool TryAuthorizeAndConsume(SecureLinkService secureService, string? oid, string id, out string data)
+    {
+        data = string.Empty;
+        return !string.IsNullOrEmpty(oid) && secureService.TryRetrieve(id, oid, out data);
     }
 }
 
