@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Qdrant.Client;
 using Qdrant.Client.Grpc;
 using SPMCP.Indexer;
+using System.Security.Cryptography;
 using System.Text;
 
 public class IndexerWorker : BackgroundService
@@ -29,6 +30,16 @@ public class IndexerWorker : BackgroundService
         var qHost = config["Qdrant:Host"] ?? "localhost";
         var qPort = int.Parse(config["Qdrant:Port"] ?? "6334");
         _qdrant = new QdrantClient(host: qHost, port: qPort);
+    }
+
+    // Stable per-chunk point ID: deterministic Guid derived from an MD5 hash of the SharePoint
+    // relative URL plus chunk index, so a rerun upserts over the same IDs instead of duplicating.
+    // Static + pure so it is unit-testable without constructing the whole worker.
+    public static Guid ComputePointId(string serverRelativeUrl, int chunkIndex)
+    {
+        var input = $"{serverRelativeUrl}#{chunkIndex}";
+        var hash = MD5.HashData(Encoding.UTF8.GetBytes(input));
+        return new Guid(hash);
     }
 
     // Stage 6 safety guard: refuse to start if the crawl root overlaps the secured (never-to-be-indexed) site.
@@ -62,9 +73,12 @@ public class IndexerWorker : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var runId = Guid.NewGuid();
+            bool cycleFailed = false;
+
             try
             {
-                _log.LogInformation("🔄 Starting Sync Cycle...");
+                _log.LogInformation("🔄 Starting Sync Cycle... run_id={RunId}", runId);
 
                 // 2. Get Files from SharePoint
                 var files = await _sp.GetAllDocumentsAsync(_libraryName, stoppingToken);
@@ -84,15 +98,15 @@ public class IndexerWorker : BackgroundService
 
                         var points = new List<PointStruct>();
                         int chunkId = 0;
+                        var indexedUtc = DateTime.UtcNow.ToString("O");
 
                         // 4. Chunk & Embed (Same logic as MCP)
                         foreach (var chunk in Chunk(text, 1000)) // 1000 chars per chunk
                         {
                             var vector = _bert.GenerateEmbedding(chunk);
 
-                            // Create Unique ID for this chunk
-                            var idStr = $"{file.ServerRelativeUrl}_{chunkId}";
-                            var pointId = (ulong)idStr.GetHashCode(); // Simple Hash ID
+                            // Stable per-chunk ID: a rerun upserts over the same points instead of duplicating.
+                            var pointId = ComputePointId(file.ServerRelativeUrl, chunkId);
 
                             // 5. Save to Qdrant
                             var point = new PointStruct
@@ -102,7 +116,10 @@ public class IndexerWorker : BackgroundService
                                 Payload = {
                                     ["filename"] = file.Title,
                                     ["url"] = file.ServerRelativeUrl,
-                                    ["content"] = chunk
+                                    ["content"] = chunk,
+                                    ["run_id"] = runId.ToString(),
+                                    ["chunk_index"] = chunkId,
+                                    ["indexed_utc"] = indexedUtc
                                 }
                             };
                             points.Add(point);
@@ -122,10 +139,49 @@ public class IndexerWorker : BackgroundService
             }
             catch (Exception ex)
             {
+                cycleFailed = true;
                 _log.LogError($"🔥 Critical Indexer Error: {ex.Message}");
             }
 
+            if (!cycleFailed)
+            {
+                await DeleteStalePointsAsync(runId, stoppingToken);
+            }
+            else
+            {
+                _log.LogWarning("Cycle {RunId} had a whole-cycle exception; retaining stale points (no delete).", runId);
+            }
+
             await Task.Delay(TimeSpan.FromHours(1), stoppingToken);
+        }
+    }
+
+    // Removes points left over from prior runs (run_id != the run that just completed cleanly),
+    // handling renamed/deleted/modified SharePoint files whose old chunks would otherwise linger.
+    // Only called after a cycle with zero whole-cycle exceptions, so a partial crawl never prunes
+    // points that a failed run simply didn't get to re-index.
+    private async Task DeleteStalePointsAsync(Guid currentRunId, CancellationToken ct)
+    {
+        try
+        {
+            var staleFilter = new Filter
+            {
+                MustNot = { Conditions.MatchKeyword("run_id", currentRunId.ToString()) }
+            };
+
+            var staleCount = await _qdrant.CountAsync(COLLECTION, staleFilter, cancellationToken: ct);
+            if (staleCount == 0)
+            {
+                _log.LogInformation("No stale points to remove for run {RunId}.", currentRunId);
+                return;
+            }
+
+            await _qdrant.DeleteAsync(COLLECTION, staleFilter, cancellationToken: ct);
+            _log.LogInformation("🧹 Removed {Count} stale point(s) not in run {RunId}.", staleCount, currentRunId);
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Failed to delete stale points for run {RunId}.", currentRunId);
         }
     }
 
