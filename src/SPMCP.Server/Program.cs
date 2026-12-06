@@ -26,6 +26,7 @@ using ModelContextProtocol.Server;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
+using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -57,6 +58,13 @@ authBuilder.AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd
 authBuilder.AddMicrosoftIdentityWebApi(
     configureJwtBearerOptions: options =>
     {
+        // v1.0 Entra tokens emit long-form claim URIs instead of the short v2.0 names (oid, upn, scp);
+        // disable the inbound claim-type remapping so both forms are available to ClaimNames below,
+        // and point Name/Role at the claim types this app actually uses.
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters.NameClaimType = "preferred_username";
+        options.TokenValidationParameters.RoleClaimType = "roles";
+
         options.Events ??= new JwtBearerEvents();
         var existingOnTokenValidated = options.Events.OnTokenValidated;
         options.Events.OnTokenValidated = async context =>
@@ -268,6 +276,24 @@ app.Use(async (ctx, next) =>
         var log = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AUTHDBG");
         log.LogInformation("[AUTHDBG] path={Path} hasBearer={HasBearer} authenticated={IsAuth} claims={Claims}",
             ctx.Request.Path, hasBearer, isAuth, claims);
+
+        // TODO remove before merge — on auth failure, decode (without validating) the raw bearer
+        // token to see what claim *types* the caller actually sent, since MapInboundClaims=false
+        // means the principal above only reflects what validation accepted/rejected, not the raw token.
+        if (!authResult.Succeeded && hasBearer)
+        {
+            try
+            {
+                var rawToken = ctx.Request.Headers["Authorization"].ToString()["Bearer ".Length..].Trim();
+                var jwt = new JwtSecurityTokenHandler().ReadJwtToken(rawToken);
+                var claimTypes = string.Join(";", jwt.Claims.Select(c => c.Type));
+                log.LogInformation("[AUTHDBG-RAW] claimTypes={Types}", claimTypes);
+            }
+            catch (Exception ex)
+            {
+                log.LogInformation("[AUTHDBG-RAW] could not decode bearer token: {Reason}", ex.Message);
+            }
+        }
     }
 
     await next();
@@ -283,14 +309,32 @@ app.Run();
 // 3. SERVICES
 // ------------------------------------------------------------
 
+// Tolerates both the short v2.0 Entra claim names and the long-form v1.0 claim URIs, since
+// options.MapInboundClaims = false (Stage 1 auth setup) means no automatic remapping occurs.
+public static class ClaimNames
+{
+    private const string OidLongUri = "http://schemas.microsoft.com/identity/claims/objectidentifier";
+    private const string UpnLongUri = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn";
+    private const string ScopeLongUri = "http://schemas.microsoft.com/identity/claims/scope";
+
+    public static string? FindOid(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("oid")?.Value ?? principal?.FindFirst(OidLongUri)?.Value;
+
+    public static string? FindUpn(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("upn")?.Value ?? principal?.FindFirst(UpnLongUri)?.Value;
+
+    public static string? FindScp(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("scp")?.Value ?? principal?.FindFirst(ScopeLongUri)?.Value;
+}
+
 // Pure predicate extracted from OnTokenValidated so it can be unit-tested without a real JwtBearer pipeline.
 public static class TokenValidationRules
 {
     public static bool IsAcceptable(System.Security.Claims.ClaimsPrincipal? principal, out string failureReason)
     {
-        var oid = principal?.FindFirst("oid")?.Value;
+        var oid = ClaimNames.FindOid(principal);
         var idtyp = principal?.FindFirst("idtyp")?.Value;
-        var scp = principal?.FindFirst("scp")?.Value;
+        var scp = ClaimNames.FindScp(principal);
 
         if (string.IsNullOrEmpty(oid))
         {
@@ -330,12 +374,12 @@ public sealed class CallerContextProvider : ICallerContextProvider
         var httpContext = _httpContextAccessor.HttpContext
             ?? throw new UnauthorizedAccessException("No HttpContext is available to resolve the caller identity.");
         var user = httpContext.User;
-        var oid = user?.FindFirst("oid")?.Value;
+        var oid = ClaimNames.FindOid(user);
         if (string.IsNullOrEmpty(oid))
         {
             throw new UnauthorizedAccessException("Caller identity is missing the required 'oid' claim.");
         }
-        var upn = user?.FindFirst("preferred_username")?.Value ?? user?.FindFirst("upn")?.Value;
+        var upn = user?.FindFirst("preferred_username")?.Value ?? ClaimNames.FindUpn(user);
         var name = user?.FindFirst("name")?.Value;
         return new CallerContext(oid, upn, name);
     }

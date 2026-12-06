@@ -48,4 +48,30 @@ public class TokenValidationRulesTests
         Assert.True(ok);
         Assert.Equal("", reason);
     }
+
+    [Fact]
+    public void Accepts_OidUnderLongClaimUri()
+    {
+        // v1.0 Entra tokens (and MapInboundClaims=false with no remapping) emit the long-form URI
+        // instead of the short "oid" name; ClaimNames.FindOid must still find it.
+        var claims = new List<Claim>
+        {
+            new("http://schemas.microsoft.com/identity/claims/objectidentifier", "user-oid"),
+            new("scp", "openid access_as_user"),
+        };
+        var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, "TestAuth"));
+
+        var ok = TokenValidationRules.IsAcceptable(principal, out var reason);
+        Assert.True(ok);
+        Assert.Equal("", reason);
+    }
+
+    [Fact]
+    public void Accepts_OidUnderShortClaimName()
+    {
+        var principal = MakePrincipal(oid: "user-oid", idtyp: "user", scp: "access_as_user");
+        var ok = TokenValidationRules.IsAcceptable(principal, out var reason);
+        Assert.True(ok);
+        Assert.Equal("", reason);
+    }
 }
