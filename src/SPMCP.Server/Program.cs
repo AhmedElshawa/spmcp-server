@@ -6,6 +6,9 @@
 #nullable enable
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -23,6 +26,7 @@ using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Server;
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -41,22 +45,85 @@ builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 
 builder.Services.AddMemoryCache();
+builder.Services.AddHttpContextAccessor();
 
 // Auth (Entra ID)
-builder.Services.AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme)
-    .AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"));
+// Browser/cookie scheme (unchanged): used for the /secure-view interactive sign-in flow.
+var authBuilder = builder.Services.AddAuthentication(OpenIdConnectDefaults.AuthenticationScheme);
+authBuilder.AddMicrosoftIdentityWebApp(builder.Configuration.GetSection("AzureAd"));
+
+// Keep the OIDC-issued cookie principal's "oid" under the short v2.0 claim name (not remapped to
+// the long objectidentifier URI), matching the StoreData/TryRetrieve OwnerOid comparison below.
+// ClaimNames.FindOid still falls back to the long URI, so either form is tolerated regardless.
+builder.Services.Configure<OpenIdConnectOptions>(OpenIdConnectDefaults.AuthenticationScheme, o =>
+{
+    o.MapInboundClaims = false;
+});
+
+// API/token scheme (new): used by the MCP endpoint to authenticate the calling user via a
+// delegated access token instead of AllowAnonymous(). Registered alongside the cookie scheme
+// above without changing the default scheme, so the browser flow is unaffected.
+authBuilder.AddMicrosoftIdentityWebApi(
+    configureJwtBearerOptions: options =>
+    {
+        // v1.0 Entra tokens emit long-form claim URIs instead of the short v2.0 names (oid, upn, scp);
+        // disable the inbound claim-type remapping so both forms are available to ClaimNames below,
+        // and point Name/Role at the claim types this app actually uses.
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters.NameClaimType = "preferred_username";
+        options.TokenValidationParameters.RoleClaimType = "roles";
+
+        options.Events ??= new JwtBearerEvents();
+        var existingOnTokenValidated = options.Events.OnTokenValidated;
+        options.Events.OnTokenValidated = async context =>
+        {
+            if (existingOnTokenValidated is not null)
+            {
+                await existingOnTokenValidated(context);
+            }
+
+            var logger = context.HttpContext.RequestServices
+                .GetRequiredService<ILoggerFactory>()
+                .CreateLogger("Auth");
+
+            if (!TokenValidationRules.IsAcceptable(context.Principal, out var failureReason))
+            {
+                logger.LogWarning("JWT rejected: {Reason}", failureReason);
+                context.Fail(failureReason);
+                return;
+            }
+        };
+    },
+    configureMicrosoftIdentityOptions: builder.Configuration.GetSection("AzureAd").Bind,
+    jwtBearerScheme: JwtBearerDefaults.AuthenticationScheme);
 
 builder.Services.AddAuthorization(options =>
 {
     // Remove global fallback to allow the Bot to access /mcp/stream anonymously
     // options.FallbackPolicy = options.DefaultPolicy; 
+
+    // Required by MCP endpoints: delegated user token only (JwtBearer scheme), with an 'oid' claim.
+    options.AddPolicy("McpUser", policy =>
+        policy.AddAuthenticationSchemes(JwtBearerDefaults.AuthenticationScheme)
+              .RequireAuthenticatedUser()
+              .RequireClaim("oid"));
+
+    SecureViewAuthorizationPolicy.Apply(options);
 });
 
+// Config: "Spmcp" section — validated at startup; a missing/invalid key throws immediately with a
+// clear message instead of silently falling back to a hardcoded value (see SpmcpServerOptions above).
+builder.Services.AddOptions<SpmcpServerOptions>()
+    .Bind(builder.Configuration.GetSection("Spmcp"))
+    .ValidateDataAnnotations()
+    .ValidateOnStart();
+
 // Services
-builder.Services.AddSingleton<DataMaskingService>();
 builder.Services.AddSingleton<SecureLinkService>();
 builder.Services.AddSingleton<RetrievalService>();
 builder.Services.AddSingleton<SharePointService>();
+builder.Services.AddScoped<ICallerContextProvider, CallerContextProvider>();
+builder.Services.AddSingleton<ILoginNameMapper, ConfigLoginNameMapper>();
 builder.Services.AddSingleton<SynonymService>(sp =>
     new SynonymService("synonyms.json", sp.GetRequiredService<ILogger<SynonymService>>()));
 
@@ -70,22 +137,23 @@ builder.Services.AddSingleton<BertEngine>(sp =>
         Console.WriteLine("⚠️ AI Model missing. Semantic Reranking DISABLED.");
         return null!;
     }
-    return new BertEngine(modelPath, vocabPath);
+    var embeddingDimension = sp.GetRequiredService<IOptions<SpmcpServerOptions>>().Value.EmbeddingDimension;
+    return new BertEngine(modelPath, vocabPath, embeddingDimension);
 });
 
 builder.Services.AddSingleton<Qdrant.Client.QdrantClient>(sp =>
 {
-    // These values should be read from appsettings.json if possible, 
-    // but for simplicity, hardcode the connection to your Docker container:
-    return new Qdrant.Client.QdrantClient(host: "localhost", port: 6334);
+    var spmcp = sp.GetRequiredService<IOptions<SpmcpServerOptions>>().Value;
+    return new Qdrant.Client.QdrantClient(host: spmcp.QdrantHost, port: spmcp.QdrantPort);
 });
 // Config
-builder.Services.AddOptions<SharePointOptions>().Configure(cfg =>
+builder.Services.AddOptions<SharePointOptions>().Configure<IOptions<SpmcpServerOptions>>((cfg, spmcpOpt) =>
 {
     var c = builder.Configuration;
-    cfg.SiteUrl = c["SP:SiteUrl"] ?? "http://sharepoint/sites/public-masked";
-    cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? "http://sharepoint/sites/secure-vault";
-    cfg.PublicUrl = c["SP:PublicUrl"] ?? "https://shawamcpweb.italynorth.cloudapp.azure.com";
+    var spmcp = spmcpOpt.Value;
+    cfg.SiteUrl = c["SP:SiteUrl"] ?? spmcp.MaskedSiteUrl;
+    cfg.SecureSiteUrl = c["SP:SecureSiteUrl"] ?? spmcp.SecureSiteUrl;
+    cfg.PublicUrl = c["SP:PublicUrl"] ?? spmcp.PublicUrl;
     cfg.Domain = c["SP:Domain"];
     cfg.Username = c["SP:Username"];
     cfg.Password = c["SP:Password"];
@@ -116,6 +184,8 @@ builder.Services.AddMcpServer()
 
 var app = builder.Build();
 
+var securePathPrefix = app.Services.GetRequiredService<IOptions<SpmcpServerOptions>>().Value.SecurePathPrefix.Trim('/');
+
 // ------------------------------------------------------------
 // 2. ENDPOINTS
 // ------------------------------------------------------------
@@ -124,10 +194,19 @@ app.UseRouting();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
+app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLinkService secureService, ILoggerFactory loggerFactory) =>
 {
-    var data = secureService.RetrieveData(id);
-    if (string.IsNullOrEmpty(data)) return Results.Content("Link Expired", "text/html");
+    var logger = loggerFactory.CreateLogger("SecureView");
+    // Authorization ("SecureViewUser" policy) already guarantees an authenticated principal here;
+    // this only decides whether that principal is the link's owner. ClaimNames.FindOid tolerates
+    // both the short "oid" name and the long objectidentifier URI.
+    var oid = ClaimNames.FindOid(http.User);
+    if (!SecureViewAccess.TryAuthorizeAndConsume(secureService, oid, id, out var data))
+    {
+        logger.LogWarning("[VIEW] denied linkId={Id} oid={Oid}", id, oid ?? "(none)");
+        return Results.Content("Not authorised for this link", "text/plain", statusCode: StatusCodes.Status403Forbidden);
+    }
+    logger.LogInformation("[VIEW] oid={Oid} linkId={Id}", oid, id);
 
     // AUTO-HIGHLIGHTER LOGIC:
     // Wraps likely "Values" (Amounts, IBANs, IDs) in a green span
@@ -179,7 +258,7 @@ app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
                     <div class='content'>{formattedData}</div>
 
                     <p style='text-align: center; color: #9ca3af; margin-top: 40px; font-size: 12px; border-top: 1px solid #e5e7eb; padding-top: 20px;'>
-                        ACCESS ID: {Guid.NewGuid()} &bull; AUDIT LOGGED
+                        ACCESS ID: {WebUtility.HtmlEncode(id)} &bull; AUDIT LOGGED
                     </p>
                 </div>
             </body>
@@ -187,49 +266,10 @@ app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
 
     return Results.Content(html, "text/html; charset=utf-8");
 
-}).RequireAuthorization();
+}).RequireAuthorization(SecureViewAuthorizationPolicy.Name);
 
-//app.MapGet("/secure-view/{id}", (string id, SecureLinkService secureService) =>
-//{
-//    var data = secureService.RetrieveData(id);
-//    if (string.IsNullOrEmpty(data)) return Results.Content("Link Expired", "text/html");
-
-//    // FIX 1: Added <meta charset='utf-8'> inside the HTML head (Critical for browsers)
-//    var html = $@"
-//        <!DOCTYPE html>
-//        <html lang='en'>
-//            <head>
-//                <meta charset='utf-8'> 
-//                <title>Secure View</title>
-//                <style>
-//                    body {{ font-family: 'Segoe UI', sans-serif; padding: 40px; background-color: #f3f4f6; display:flex; justify-content:center; }}
-//                    .card {{ background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.1); max-width: 600px; width:100%; }}
-//                    .header {{ border-bottom: 2px solid #d9534f; padding-bottom: 15px; margin-bottom: 20px; }}
-//                    .content {{ background: #fff1f2; border-left: 4px solid #d9534f; padding: 20px; font-family: Consolas, monospace; font-size: 16px; white-space: pre-wrap; color: #111; }}
-//                </style>
-//            </head>
-//            <body>
-//                <div class='card'>
-//                    <div class='header'>
-//                        <h2 style='color: #d9534f; margin: 0;'>🔒 Restricted Data Access</h2>
-//                        <small style='color: #6b7280;'>Authorized by Platinum Shadow Engine</small>
-//                    </div>
-
-//                    <div class='content'>{WebUtility.HtmlEncode(data)}</div>
-
-//                    <p style='text-align: center; color: #9ca3af; margin-top: 30px; font-size: 12px;'>
-//                        This view is audited. ID: {Guid.NewGuid()} <br> Expires in 5 minutes.
-//                    </p>
-//                </div>
-//            </body>
-//        </html>";
-
-//    // FIX 2: Explicitly set the Content-Type header with charset
-//    return Results.Content(html, "text/html; charset=utf-8");
-
-//}).RequireAuthorization();
-// Open Endpoint (Bot only)
-app.MapMcp("/mcp/stream").AllowAnonymous();
+// MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
+app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
 
 app.Run();
@@ -238,29 +278,146 @@ app.Run();
 // 3. SERVICES
 // ------------------------------------------------------------
 
+// Extracted from the AddAuthorization lambda so the policy's schemes/requirements can be
+// asserted directly in a unit test without hosting the app.
+public static class SecureViewAuthorizationPolicy
+{
+    public const string Name = "SecureViewUser";
+
+    public static void Apply(Microsoft.AspNetCore.Authorization.AuthorizationOptions options)
+    {
+        // Required by /secure-view: browser sign-in only (Cookie + OpenIdConnect schemes). Listing
+        // both schemes explicitly makes the authorization middleware issue a Challenge on each when
+        // the request is unauthenticated, so the OpenIdConnect handler's 302 redirect to Entra
+        // sign-in wins instead of the Cookie handler's bare 401/403.
+        options.AddPolicy(Name, policy =>
+            policy.AddAuthenticationSchemes(CookieAuthenticationDefaults.AuthenticationScheme, OpenIdConnectDefaults.AuthenticationScheme)
+                  .RequireAuthenticatedUser());
+    }
+}
+
+// Tolerates both the short v2.0 Entra claim names and the long-form v1.0 claim URIs, since
+// options.MapInboundClaims = false (Stage 1 auth setup) means no automatic remapping occurs.
+public static class ClaimNames
+{
+    private const string OidLongUri = "http://schemas.microsoft.com/identity/claims/objectidentifier";
+    private const string UpnLongUri = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn";
+    private const string ScopeLongUri = "http://schemas.microsoft.com/identity/claims/scope";
+
+    public static string? FindOid(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("oid")?.Value ?? principal?.FindFirst(OidLongUri)?.Value;
+
+    public static string? FindUpn(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("upn")?.Value ?? principal?.FindFirst(UpnLongUri)?.Value;
+
+    public static string? FindScp(System.Security.Claims.ClaimsPrincipal? principal) =>
+        principal?.FindFirst("scp")?.Value ?? principal?.FindFirst(ScopeLongUri)?.Value;
+}
+
+// Pure predicate extracted from OnTokenValidated so it can be unit-tested without a real JwtBearer pipeline.
+public static class TokenValidationRules
+{
+    public static bool IsAcceptable(System.Security.Claims.ClaimsPrincipal? principal, out string failureReason)
+    {
+        var oid = ClaimNames.FindOid(principal);
+        var idtyp = principal?.FindFirst("idtyp")?.Value;
+        var scp = ClaimNames.FindScp(principal);
+
+        if (string.IsNullOrEmpty(oid))
+        {
+            failureReason = "Token missing required 'oid' claim.";
+            return false;
+        }
+        if (string.Equals(idtyp, "app", StringComparison.OrdinalIgnoreCase))
+        {
+            failureReason = "App-only tokens are not permitted; a delegated user token is required.";
+            return false;
+        }
+        if (string.IsNullOrEmpty(scp) || !scp.Split(' ').Contains("access_as_user"))
+        {
+            failureReason = "Token missing required 'access_as_user' delegated scope.";
+            return false;
+        }
+        failureReason = "";
+        return true;
+    }
+}
+
+// Caller identity extracted from the validated delegated user token (see Stage 1 "McpUser" policy).
+public sealed record CallerContext(string Oid, string? Upn, string? Name);
+
+public interface ICallerContextProvider
+{
+    CallerContext GetRequired();
+}
+
+public sealed class CallerContextProvider : ICallerContextProvider
+{
+    private readonly IHttpContextAccessor _httpContextAccessor;
+    public CallerContextProvider(IHttpContextAccessor httpContextAccessor) => _httpContextAccessor = httpContextAccessor;
+
+    public CallerContext GetRequired()
+    {
+        var httpContext = _httpContextAccessor.HttpContext
+            ?? throw new UnauthorizedAccessException("No HttpContext is available to resolve the caller identity.");
+        var user = httpContext.User;
+        var oid = ClaimNames.FindOid(user);
+        if (string.IsNullOrEmpty(oid))
+        {
+            throw new UnauthorizedAccessException("Caller identity is missing the required 'oid' claim.");
+        }
+        var upn = user?.FindFirst("preferred_username")?.Value ?? ClaimNames.FindUpn(user);
+        var name = user?.FindFirst("name")?.Value;
+        return new CallerContext(oid, upn, name);
+    }
+}
+
+// Mirrors the /secure-view/{id} guard as a standalone, testable predicate: only retrieves (and
+// consumes) the single-use entry when the caller carries an oid claim; never calls TryRetrieve
+// (so the entry is never removed) when the principal has no oid.
+public static class SecureViewAccess
+{
+    public static bool TryAuthorizeAndConsume(SecureLinkService secureService, string? oid, string id, out string data)
+    {
+        data = string.Empty;
+        return !string.IsNullOrEmpty(oid) && secureService.TryRetrieve(id, oid, out data);
+    }
+}
+
 public class SecureLinkService
 {
     private readonly IMemoryCache _cache;
     public SecureLinkService(IMemoryCache cache) => _cache = cache;
-    public string StoreData(string data)
+
+    private sealed record SecureLinkEntry(string Data, string OwnerOid, string SourceUrl, DateTime CreatedUtc);
+
+    public string StoreData(string data, string ownerOid, string sourceUrl)
     {
         var id = Guid.NewGuid().ToString();
-        _cache.Set($"SECURE_{id}", data, TimeSpan.FromMinutes(5));
+        var entry = new SecureLinkEntry(data, ownerOid, sourceUrl, DateTime.UtcNow);
+        _cache.Set($"SECURE_{id}", entry, TimeSpan.FromMinutes(5));
         return id;
     }
-    public string? RetrieveData(string id) { _cache.TryGetValue($"SECURE_{id}", out string? v); return v; }
-}
 
-public class DataMaskingService
-{
-    private readonly byte[] _key; private readonly byte[] _iv;
-    public DataMaskingService(IConfiguration config)
+    // Single-use: returns false (and does not remove anything) if the link is missing/expired or
+    // the requester is not the owner that created it. On success, removes the entry so it cannot
+    // be retrieved again.
+    public bool TryRetrieve(string id, string requesterOid, out string data)
     {
-        _key = Encoding.UTF8.GetBytes("12345678901234567890123456789012");
-        _iv = Encoding.UTF8.GetBytes("1234567890123456");
+        data = string.Empty;
+        var key = $"SECURE_{id}";
+        if (!_cache.TryGetValue(key, out SecureLinkEntry? entry) || entry is null)
+        {
+            return false;
+        }
+        if (!string.Equals(entry.OwnerOid, requesterOid, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        data = entry.Data;
+        _cache.Remove(key);
+        return true;
     }
-    public string Mask(string input) => input;
-    public string Unmask(string input) => input;
 }
 
 public class SynonymService
@@ -284,10 +441,11 @@ public class RetrievalService
     private readonly BertEngine? _bert;
     private readonly Qdrant.Client.QdrantClient _qdrant;
     private readonly SharePointOptions _opt;
+    private readonly SpmcpServerOptions _spmcp;
     private readonly ILogger<RetrievalService> _log;
 
-    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, ILogger<RetrievalService> log)
-    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _log = log; }
+    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcpOpt, ILogger<RetrievalService> log)
+    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _spmcp = spmcpOpt.Value; _log = log; }
 
     public async Task<IReadOnlyList<Passage>> RetrieveAsync(string question, string libraryTitle, int topDocs, int topPassages, CancellationToken ct)
     {
@@ -417,7 +575,7 @@ public class RetrievalService
     //}
     private async Task<List<SpFileInfo>> SearchVectorsAsync(float[] queryVector, int limit, CancellationToken ct)
     {
-        const string COLLECTION_NAME = "sharepoint_docs";
+        var COLLECTION_NAME = _spmcp.QdrantCollection;
         try
         {
             // 1. Execute Search
@@ -548,12 +706,14 @@ public sealed class SharePointTools
     private readonly RetrievalService _retrieval;
     private readonly SharePointService _sp;
     private readonly SecureLinkService _secureLink;
-    private readonly DataMaskingService _masker;
     private readonly IOptions<SharePointOptions> _opt;
+    private readonly IOptions<SpmcpServerOptions> _spmcp;
     private readonly ILogger<SharePointTools> _log;
+    private readonly ICallerContextProvider _caller;
+    private readonly ILoginNameMapper _loginMapper;
 
-    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, DataMaskingService mask, IOptions<SharePointOptions> opt, ILogger<SharePointTools> log)
-    { _retrieval = ret; _sp = sp; _secureLink = link; _masker = mask; _opt = opt; _log = log; }
+    public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcp, ILogger<SharePointTools> log, ICallerContextProvider caller, ILoginNameMapper loginMapper)
+    { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _spmcp = spmcp; _log = log; _caller = caller; _loginMapper = loginMapper; }
 
 
     // Helper to sanitize and format the URL correctly
@@ -595,26 +755,6 @@ public sealed class SharePointTools
         catch (Exception ex) { _log.LogError($"[TOOL ERROR] {ex.Message}"); return new { ok = false, error = ex.Message }; }
     }
 
-    //[McpServerTool(Name = "sp_reveal_original")]
-    //public async Task<object> RevealOriginalAsync(string filePath, CancellationToken ct)
-    //{
-    //    try
-    //    {
-    //        filePath = filePath.Replace("~", "%20").Replace(" ", "%20");
-    //        var maskedSite = _opt.Value.SiteUrl;
-    //        var secureSite = _opt.Value.SecureSiteUrl;
-    //        string inputFullUrl = filePath.StartsWith("http") ? filePath : new Uri(new Uri(maskedSite), filePath).ToString();
-    //        if (!inputFullUrl.Contains(maskedSite, StringComparison.OrdinalIgnoreCase)) return new { ok = false, error = "Invalid library." };
-
-    //        var secureFullUrl = inputFullUrl.Replace(maskedSite, secureSite, StringComparison.OrdinalIgnoreCase);
-    //        _log.LogInformation($"[SHADOW] Calculated: {secureFullUrl}");
-
-    //        var rawText = await _sp.DownloadTextAsync(secureFullUrl, _opt.Value.SecureSiteUrl, ct);
-    //        var id = _secureLink.StoreData(rawText);
-    //        return new { ok = true, message = "Original retrieved.", secure_link = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}" };
-    //    }
-    //    catch (Exception ex) { _log.LogError($"[SHADOW FAIL] {ex.Message}"); return new { ok = false, error = ex.Message }; }
-    //}
     [McpServerTool(Name = "sp_reveal_original")]
     [Description("Retrieves the unmasked original document. If a specific question context is provided, it extracts only the relevant section.")]
     public async Task<object> RevealOriginalAsync(
@@ -634,12 +774,32 @@ public sealed class SharePointTools
                 return new { ok = false, error = "File is not from the masked library." };
 
             var secureFullUrl = inputFullUrl.Replace(maskedSite, secureSite, StringComparison.OrdinalIgnoreCase);
+
+            // 2. Permission gate — resolve the caller and check SharePoint read access BEFORE downloading
+            // any secure content, so a denied caller never causes the original document to be fetched.
+            var caller = _caller.GetRequired();
+
+            var spLogin = _loginMapper.MapUpnToLogin(caller.Upn);
+            if (spLogin == null)
+            {
+                _log.LogWarning("[DENY] oid={Oid} file={Url} reason=login-mapping-failed", caller.Oid, secureFullUrl);
+                return new { ok = false, error = "Caller identity could not be mapped to SharePoint" };
+            }
+
+            var fileServerRelativeUrl = new Uri(secureFullUrl).AbsolutePath;
+            var canRead = await _sp.UserCanReadAsync(fileServerRelativeUrl, spLogin, ct);
+            if (!canRead)
+            {
+                _log.LogWarning("[DENY] oid={Oid} file={Url}", caller.Oid, secureFullUrl);
+                return new { ok = false, error = "You do not have permission to view the original document" };
+            }
+
             _log.LogInformation($"[SHADOW] Downloading Secure Doc: {secureFullUrl}");
 
-            // 2. Download the FULL Secure Text
+            // 3. Download the FULL Secure Text
             var fullSecureText = await _sp.DownloadTextAsync(secureFullUrl, _opt.Value.SecureSiteUrl, ct);
 
-            // 3. THE UPGRADE: Contextual Extraction
+            // 4. THE UPGRADE: Contextual Extraction
             // If we have a context (e.g., "passport"), filter the text.
             string displayText = fullSecureText;
 
@@ -649,11 +809,12 @@ public sealed class SharePointTools
                 _log.LogInformation($"[SMART REVEAL] Extracted snippet for '{context}'");
             }
 
-            // 4. Store the (Potentially Shortened) Data
-            var id = _secureLink.StoreData(displayText);
+            // 5. Store the (Potentially Shortened) Data, bound to the calling user and single-use.
+            var id = _secureLink.StoreData(displayText, caller.Oid, secureFullUrl);
 
             // 5. Return the Link
-            var url = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}";
+            var url = $"{_opt.Value.PublicUrl.TrimEnd('/')}/{_spmcp.Value.SecurePathPrefix.Trim('/')}/{id}";
+            _log.LogInformation("[REVEAL] oid={Oid} upn={Upn} file={Url} linkId={Id}", caller.Oid, caller.Upn, secureFullUrl, id);
             return new { ok = true, message = "Secure content retrieved.", secure_link = url };
         }
         catch (Exception ex)
@@ -769,16 +930,6 @@ public sealed class SharePointTools
         return new { ok = true, files = results.Select(r => new { name = r.Title, path = r.Path }).ToList() };
     }
 
-    [McpServerTool(Name = "sp_unmask")]
-    [Description("Decodes a specific encrypted token (e.g., [[ENC:AbCd...]]) found in a document. Use this when the search result contains a specific encryption string.")]
-   
-    public Task<object> UnmaskAsync([Description("The encrypted token string exactly as it appears in the text.")] string text)
-    {
-        var clean = _masker.Unmask(text);
-        var id = _secureLink.StoreData(clean);
-        return Task.FromResult<object>(new { ok = true, secure_link = $"{_opt.Value.PublicUrl.TrimEnd('/')}/secure-view/{id}" });
-    }
-
     [McpServerTool(Name = "sp_diag")]
     [Description("Runs a diagnostic check on the system components (SharePoint connection, Qdrant database, AI Model) to verify health and connectivity.")]
     public async Task<object> DiagAsync(CancellationToken ct)
@@ -791,6 +942,56 @@ public sealed class SharePointTools
 // 6. SHAREPOINT SERVICE (Fixed JSON & Digest)
 // ------------------------------------------------------------
 public sealed class SharePointOptions { public string SiteUrl { get; set; } = ""; public string SecureSiteUrl { get; set; } = ""; public string? PublicUrl { get; set; } public string? Domain { get; set; } public string? Username { get; set; } public string? Password { get; set; } public string DefaultLibraryTitle { get; set; } = "Documents"; }
+
+// Configuration section "Spmcp": validated at startup (ValidateDataAnnotations + ValidateOnStart) so a
+// missing key fails fast with a clear message instead of silently falling back to a hardcoded value.
+public sealed class SpmcpServerOptions
+{
+    [Required] public string PublicUrl { get; set; } = "";
+    [Required] public string MaskedSiteUrl { get; set; } = "";
+    [Required] public string SecureSiteUrl { get; set; } = "";
+    [Required] public string QdrantHost { get; set; } = "";
+    [Range(1, 65535)] public int QdrantPort { get; set; }
+    [Required] public string QdrantCollection { get; set; } = "";
+    [Range(1, int.MaxValue)] public int EmbeddingDimension { get; set; }
+    [Required] public string SecurePathPrefix { get; set; } = "/secure-view";
+
+    // Stage 5: used by ILoginNameMapper to turn a caller's UPN into a SharePoint claims login name.
+    // Not [Required]: an empty/unmapped domain is a legitimate "mapping not possible" outcome, not a startup failure.
+    public string LoginNameFormat { get; set; } = "i:0#.w|{DOMAIN}\\{SAM}";
+    public Dictionary<string, string> UpnDomainToNetbios { get; set; } = new();
+}
+
+public interface ILoginNameMapper
+{
+    string? MapUpnToLogin(string? upn);
+}
+
+public sealed class ConfigLoginNameMapper : ILoginNameMapper
+{
+    private readonly SpmcpServerOptions _opt;
+    public ConfigLoginNameMapper(IOptions<SpmcpServerOptions> opt) => _opt = opt.Value;
+
+    public string? MapUpnToLogin(string? upn)
+    {
+        if (string.IsNullOrWhiteSpace(upn)) return null;
+        var at = upn.IndexOf('@');
+        if (at <= 0 || at == upn.Length - 1) return null;
+
+        var sam = upn.Substring(0, at);
+        var domain = upn.Substring(at + 1);
+
+        string? netbios = null;
+        foreach (var kv in _opt.UpnDomainToNetbios)
+        {
+            if (string.Equals(kv.Key, domain, StringComparison.OrdinalIgnoreCase)) { netbios = kv.Value; break; }
+        }
+        if (netbios == null) return null;
+
+        var format = string.IsNullOrWhiteSpace(_opt.LoginNameFormat) ? "i:0#.w|{DOMAIN}\\{SAM}" : _opt.LoginNameFormat;
+        return format.Replace("{DOMAIN}", netbios).Replace("{SAM}", sam);
+    }
+}
 
 public sealed class SharePointClient
 {
@@ -847,12 +1048,61 @@ public sealed class SharePointClient
     private async Task EnsureSuccess(HttpResponseMessage r, string u) { if (!r.IsSuccessStatusCode) throw new HttpRequestException($"HTTP {r.StatusCode} for {u}"); }
 }
 
+// BasePermissions.Low bit parsing, extracted so it can be unit-tested without a live SharePoint call.
+public static class BasePermissionsParser
+{
+    private const ulong ViewListItems = 1; // BasePermissions Low bit 0
+
+    public static bool CanViewListItems(string? low)
+    {
+        if (string.IsNullOrEmpty(low) || !ulong.TryParse(low, out var lowValue)) return false;
+        return (lowValue & ViewListItems) == ViewListItems;
+    }
+}
+
 public sealed class SharePointService
 {
     private readonly SharePointClient _client;
     private readonly ILogger<SharePointService> _log;
-    public SharePointService(SharePointClient c, ILogger<SharePointService> l) { _client = c; _log = l; }
+    private readonly IOptions<SharePointOptions> _opt;
+    public SharePointService(SharePointClient c, ILogger<SharePointService> l, IOptions<SharePointOptions> opt) { _client = c; _log = l; _opt = opt; }
     public async Task<string> GetCurrentUserAsync(CancellationToken ct) => "User Check OK";
+
+    // Stage 5 permission gate: GETs SharePoint's GetUserEffectivePermissions for a given file + SharePoint login
+    // name, parses BasePermissions.Low, and returns true only if ViewListItems (bit 0, value 1) is set.
+    // Builds the GetUserEffectivePermissions REST URL. The file path is inserted literally inside the
+    // single-quoted OData literal (only "'" is escaped to "''", SharePoint's own literal-escaping
+    // convention) — it must NOT be URL-encoded, or GetFileByServerRelativeUrl fails to resolve paths
+    // containing spaces or other characters SharePoint expects verbatim. Only the @u login value,
+    // which is a query-string value, is passed through Uri.EscapeDataString.
+    public static string BuildUserEffectivePermissionsUrl(string secureSiteUrl, string fileServerRelativeUrl, string spLoginName)
+    {
+        var secureSite = secureSiteUrl.TrimEnd('/');
+        var literalPath = fileServerRelativeUrl.Replace("'", "''");
+        var loginEncoded = Uri.EscapeDataString(spLoginName);
+        return $"{secureSite}/_api/web/GetFileByServerRelativeUrl('{literalPath}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{loginEncoded}'";
+    }
+
+    public async Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)
+    {
+        try
+        {
+            var url = BuildUserEffectivePermissionsUrl(_opt.Value.SecureSiteUrl, fileServerRelativeUrl, spLoginName);
+
+            var doc = await _client.GetAsync(url, ct);
+            if (!JsonHelpers.TryPath(doc.RootElement, "d.GetUserEffectivePermissions.Low", out var lowEl))
+                if (!JsonHelpers.TryPath(doc.RootElement, "GetUserEffectivePermissions.Low", out lowEl))
+                    return false;
+
+            var low = lowEl.ValueKind == JsonValueKind.String ? lowEl.GetString() : lowEl.ToString();
+            return BasePermissionsParser.CanViewListItems(low);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[PERM CHECK FAILED] {ex.Message}");
+            return false;
+        }
+    }
 
     public async Task<IReadOnlyList<SpFileInfo>> SearchFilesAsync(string kql, int top, CancellationToken ct)
     {
@@ -915,7 +1165,7 @@ public sealed class SharePointService
     }
 }
 
-static class JsonHelpers { public static bool TryPath(JsonElement e, string p, out JsonElement r) { r = e; foreach (var s in p.Split('.')) if (r.ValueKind != JsonValueKind.Object || !r.TryGetProperty(s, out r)) return false; return true; } }
+public static class JsonHelpers { public static bool TryPath(JsonElement e, string p, out JsonElement r) { r = e; foreach (var s in p.Split('.')) if (r.ValueKind != JsonValueKind.Object || !r.TryGetProperty(s, out r)) return false; return true; } }
 public sealed record SpFileInfo(string Title, string Path, string ServerRelativeUrl);
 
 static class FileTextExtractor
@@ -986,25 +1236,45 @@ public class BertEngine
     private readonly BertTokenizer _tokenizer;
     private readonly PredictionEngine<BertInput, BertOutput> _predictionEngine;
     private readonly object _lock = new object();
-    private const int EmbeddingsSize = 768;
+    private readonly int EmbeddingsSize;
 
-    public BertEngine(string modelPath, string vocabPath)
+    public BertEngine(string modelPath, string vocabPath, int embeddingDimension)
     {
+        EmbeddingsSize = embeddingDimension;
         _mlContext = new MLContext();
-        _tokenizer = BertTokenizer.Create(vocabPath);
+        _tokenizer = CreateTokenizer(vocabPath);
         var pipeline = _mlContext.Transforms.ApplyOnnxModel(modelFile: modelPath, outputColumnNames: new[] { "last_hidden_state" }, inputColumnNames: new[] { "input_ids", "attention_mask" });
         var emptyData = _mlContext.Data.LoadFromEnumerable(new List<BertInput>());
         _model = pipeline.Fit(emptyData);
         _predictionEngine = _mlContext.Model.CreatePredictionEngine<BertInput, BertOutput>(_model);
     }
 
+    // mBERT-cased: casing must be preserved (do not lowercase before tokenization).
+    public static BertTokenizer CreateTokenizer(string vocabPath) =>
+        BertTokenizer.Create(vocabPath, new BertOptions { LowerCaseBeforeTokenization = false });
+
+    // EncodeToIds does not add special tokens; add [CLS]/[SEP] explicitly and
+    // truncate the content to 510 tokens so the encoded sequence (with the two
+    // special tokens) stays within the model's 512-token limit. Extracted as a
+    // static method (taking the tokenizer, not the whole engine) so it is
+    // testable without loading the ONNX model.
+    public static long[] EncodeWithSpecialTokens(BertTokenizer tokenizer, string text)
+    {
+        var contentTokens = tokenizer.EncodeToIds(text);
+        var contentCount = Math.Min(contentTokens.Count, 510);
+        var count = contentCount + 2;
+        var inputIds = new long[count];
+        inputIds[0] = tokenizer.ClassificationTokenId;
+        for (int i = 0; i < contentCount; i++) inputIds[i + 1] = contentTokens[i];
+        inputIds[count - 1] = tokenizer.SeparatorTokenId;
+        return inputIds;
+    }
+
     public float[] GenerateEmbedding(string text)
     {
-        var tokens = _tokenizer.EncodeToIds(text);
-        var count = Math.Min(tokens.Count, 510);
-        var inputIds = tokens.Take(count).Select(t => (long)t).ToArray();
+        var inputIds = EncodeWithSpecialTokens(_tokenizer, text);
+        var count = inputIds.Length;
         var attentionMask = Enumerable.Repeat(1L, count).ToArray();
-       
         var input = new BertInput { InputIds = inputIds, AttentionMask = attentionMask};
         BertOutput output;
         lock (_lock) { output = _predictionEngine.Predict(input); }

@@ -65,12 +65,12 @@ namespace SPMCP.Indexer
             }
         }
 
-        public async Task<string> DownloadTextAsync(string url, string? siteUrl, CancellationToken ct)
+        public async Task<string?> DownloadTextAsync(string url, string? siteUrl, CancellationToken ct)
         {
             await using var s = await _client.GetFileAsync(url, siteUrl, ct);
             using var ms = new MemoryStream();
             await s.CopyToAsync(ms, ct);
-            return FileTextExtractor.ExtractText(url, ms.ToArray());
+            return FileTextExtractor.ExtractText(url, ms.ToArray(), _log);
         }
 
         private List<SpFileInfo> ParseResults(JsonDocument doc)
