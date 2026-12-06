@@ -19,13 +19,7 @@ Alternative tried and abandoned: all-MiniLM-L6-v2 ONNX (384-dim, 30,522 vocab,
 English-only); faster and smaller but incompatible with the multilingual corpus
 target. Not included in this repository.
 
-Validation status (2026-12-05, Copilot Studio → MCP → Qdrant + SharePoint KQL):
-
-- English query → English document: validated (HR policy, cited).
-- Egyptian Arabic query → English documents: validated (two RFP responses, cited).
-- Egyptian Arabic query (two words, misspelled) → Arabic-language document: validated (Q4 2025 compliance report).
-- Sensitive-field masking in agent responses and audit-logged secure-view links: validated on the Arabic document.
-- Not yet tested: French; Franco-Arabic (Arabizi) queries; multiple sites; per-user permission trimming (service account only).
+Validated 2026-12-06 on the re-indexed 87-point collection (cased mBERT tokenizer, [CLS]/[SEP]): English→English, Arabic→English, Arabic→Arabic and typo-tolerant Arabic queries. Per-user secure links validated with two Entra-Connect-synced users: owner-bound, single-use, cross-user 403, and SharePoint permission deny on a trimmed file (also observed for an unprivileged tenant admin). Note: Copilot Studio's orchestrator may translate tool arguments; the sp_retrieve 'question' parameter description must instruct verbatim pass-through and topPassages should be 10.
 
 ## Model/vocab files excluded from this repository
 

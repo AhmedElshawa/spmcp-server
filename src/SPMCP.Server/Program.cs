@@ -27,7 +27,6 @@ using ModelContextProtocol.Server;
 using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
-using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -185,52 +184,6 @@ builder.Services.AddMcpServer()
 
 var app = builder.Build();
 
-// TODO remove before merge — raw token diagnostics, registered first so it runs for every
-// /mcp request regardless of auth outcome (before UseAuthentication/UseAuthorization even run).
-// Decodes the bearer token WITHOUT validating it; logs only non-identifying claim metadata
-// (never oid, upn, name, sub, or the token itself) at Warning level under the "Auth" category
-// so it passes the same log filters as "JWT rejected".
-app.Use(async (ctx, next) =>
-{
-    if (ctx.Request.Path.StartsWithSegments("/mcp"))
-    {
-        var log = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Auth");
-        var authHeader = ctx.Request.Headers["Authorization"].ToString();
-
-        if (authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var rawToken = authHeader["Bearer ".Length..].Trim();
-                var jwt = new JwtSecurityTokenHandler().ReadJwtToken(rawToken);
-
-                var ver = jwt.Claims.FirstOrDefault(c => c.Type == "ver")?.Value ?? "(none)";
-                var aud = jwt.Audiences.FirstOrDefault() ?? "(none)";
-                var iss = jwt.Issuer ?? "(none)";
-                var idtyp = jwt.Claims.FirstOrDefault(c => c.Type == "idtyp")?.Value ?? "(none)";
-                var hasOid = ClaimNames.HasOid(jwt.Claims);
-                var scp = ClaimNames.FindScp(jwt.Claims);
-                var hasScp = scp is not null;
-                var claimTypes = string.Join(";", jwt.Claims.Select(c => c.Type));
-
-                log.LogWarning(
-                    "[AUTHDBG-RAW] ver={Ver} aud={Aud} iss={Iss} idtyp={Idtyp} hasOid={HasOid} hasScp={HasScp} scp={Scp} claimTypes={ClaimTypes}",
-                    ver, aud, iss, idtyp, hasOid, hasScp, scp ?? "(none)", claimTypes);
-            }
-            catch (Exception ex)
-            {
-                log.LogWarning("[AUTHDBG-RAW] could not decode bearer token: {Reason}", ex.Message);
-            }
-        }
-        else
-        {
-            log.LogWarning("[AUTHDBG-RAW] noBearer");
-        }
-    }
-
-    await next();
-});
-
 var securePathPrefix = app.Services.GetRequiredService<IOptions<SpmcpServerOptions>>().Value.SecurePathPrefix.Trim('/');
 
 // ------------------------------------------------------------
@@ -359,14 +312,6 @@ public static class ClaimNames
 
     public static string? FindScp(System.Security.Claims.ClaimsPrincipal? principal) =>
         principal?.FindFirst("scp")?.Value ?? principal?.FindFirst(ScopeLongUri)?.Value;
-
-    // Raw-claim overloads for diagnostics that decode a JwtSecurityToken directly (before any
-    // ClaimsPrincipal exists), so the same short/long-URI tolerance applies there too.
-    public static bool HasOid(IEnumerable<System.Security.Claims.Claim> claims) =>
-        claims.Any(c => c.Type == "oid" || c.Type == OidLongUri);
-
-    public static string? FindScp(IEnumerable<System.Security.Claims.Claim> claims) =>
-        claims.FirstOrDefault(c => c.Type == "scp" || c.Type == ScopeLongUri)?.Value;
 }
 
 // Pure predicate extracted from OnTokenValidated so it can be unit-tested without a real JwtBearer pipeline.
