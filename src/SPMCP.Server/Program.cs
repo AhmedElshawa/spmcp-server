@@ -6,6 +6,7 @@
 #nullable enable
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
@@ -245,6 +246,32 @@ app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLi
     return Results.Content(html, "text/html; charset=utf-8");
 
 }).RequireAuthorization();
+
+// TODO remove before merge — temporary auth diagnostics for /mcp requests.
+// Runs before authorization, so it explicitly authenticates against the JwtBearer
+// scheme to surface claims even when the policy later rejects the request.
+app.Use(async (ctx, next) =>
+{
+    if (ctx.Request.Path.StartsWithSegments("/mcp"))
+    {
+        var hasBearer = ctx.Request.Headers.ContainsKey("Authorization")
+            && ctx.Request.Headers["Authorization"].ToString().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
+
+        var authResult = await ctx.AuthenticateAsync(JwtBearerDefaults.AuthenticationScheme);
+        var principal = authResult.Succeeded ? authResult.Principal : ctx.User;
+
+        var isAuth = principal?.Identity?.IsAuthenticated ?? false;
+        var claims = principal == null
+            ? string.Empty
+            : string.Join(";", principal.Claims.Select(c => $"{c.Type}={c.Value}"));
+
+        var log = ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AUTHDBG");
+        log.LogInformation("[AUTHDBG] path={Path} hasBearer={HasBearer} authenticated={IsAuth} claims={Claims}",
+            ctx.Request.Path, hasBearer, isAuth, claims);
+    }
+
+    await next();
+});
 
 // MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
 app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
