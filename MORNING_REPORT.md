@@ -14,7 +14,7 @@ Started from commit: `6176f04` ("docs: validation results 2026-12-05")
 
 ## Stage 1 — user-token authentication
 
-Status: **done**. Commit `549cfb0`.
+Status: **done**. Commit `4416e57`.
 
 Files changed:
 - `src/SPMCP.Server/Program.cs` — added `Microsoft.AspNetCore.Authentication.JwtBearer` using; registered a second auth scheme (`AddMicrosoftIdentityWebApi`, scheme name `JwtBearerDefaults.AuthenticationScheme` = "Bearer") on the same `AuthenticationBuilder` as the existing cookie/OIDC `AddMicrosoftIdentityWebApp` scheme, without changing the default scheme. Added an `OnTokenValidated` handler that fails (logs Warning) when `oid` is missing, `idtyp == "app"`, or `scp` is missing/doesn't contain `access_as_user`. Added authorization policy `"McpUser"` (JwtBearer scheme, authenticated, `RequireClaim("oid")`). Changed `app.MapMcp("/mcp/stream").AllowAnonymous()` to `.RequireAuthorization("McpUser")`.
@@ -139,7 +139,7 @@ Status: **done**. Commit `1d5e15e`.
 | 5 — SharePoint permission gate (code only, untested) | done | `8fb1a01` |
 | 6 — Indexer safety guard | done | `c264d64` |
 | 7 — unit tests | done | `128bc8c` |
-| 8 — morning report | done | (this commit) |
+| 8 — morning report | done | `d8fe8a8` |
 
 No stage failed, so the build-gate retry/revert path (3 retries → `git checkout -- .` / `git clean -fd` → document → move on) was never exercised. Every stage built clean on the first `dotnet build SPMCP.sln -c Release` attempt.
 
