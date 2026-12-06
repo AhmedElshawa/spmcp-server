@@ -64,6 +64,10 @@ public class IndexerWorker : BackgroundService
             _lifetime.StopApplication();
             return;
         }
+        if (string.IsNullOrWhiteSpace(_opt.SecureSiteUrl))
+        {
+            _log.LogWarning("SecureSiteUrl not configured; overlap guard is disabled");
+        }
         _log.LogInformation("Crawl root: {SiteUrl}; excluded: {SecureSiteUrl}", _opt.SiteUrl, _opt.SecureSiteUrl);
 
         _log.LogInformation("🚀 Indexer Service Started.");
@@ -156,32 +160,89 @@ public class IndexerWorker : BackgroundService
         }
     }
 
-    // Removes points left over from prior runs (run_id != the run that just completed cleanly),
-    // handling renamed/deleted/modified SharePoint files whose old chunks would otherwise linger.
-    // Only called after a cycle with zero whole-cycle exceptions, so a partial crawl never prunes
-    // points that a failed run simply didn't get to re-index.
+    // Payload field used for both stale-point cleanup filters below. Extracted as a static method
+    // (not a constant string literal repeated per-call) so filter construction is centrally testable.
+    private const string RunIdField = "run_id";
+
+    // Points written before run_id existed (pre stage-9c) have no run_id at all; this filter finds them.
+    // Static + pure so it is unit-testable without constructing the whole worker.
+    public static Filter LegacyCleanupFilter() =>
+        new Filter { Must = { Conditions.IsEmpty(RunIdField) } };
+
+    // Points left over from a prior crawl cycle: any run_id other than the one that just completed cleanly.
+    // Static + pure so it is unit-testable without constructing the whole worker.
+    public static Filter StaleCleanupFilter(Guid currentRunId) =>
+        new Filter { MustNot = { Conditions.MatchKeyword(RunIdField, currentRunId.ToString()) } };
+
+    // Removes points left over from prior runs, handling renamed/deleted/modified SharePoint files
+    // whose old chunks would otherwise linger. Only called after a cycle with zero whole-cycle
+    // exceptions, so a partial crawl never prunes points that a failed run simply didn't get to
+    // re-index. The two cleanups are independent: a failure in one must not prevent the other.
     private async Task DeleteStalePointsAsync(Guid currentRunId, CancellationToken ct)
+    {
+        await DeleteLegacyPointsWithoutRunIdAsync(ct);
+        await DeleteOtherRunPointsAsync(currentRunId, ct);
+    }
+
+    private async Task DeleteLegacyPointsWithoutRunIdAsync(CancellationToken ct)
     {
         try
         {
-            var staleFilter = new Filter
+            var filter = LegacyCleanupFilter();
+            var legacyCount = await _qdrant.CountAsync(COLLECTION, filter, cancellationToken: ct);
+            if (legacyCount == 0)
             {
-                MustNot = { Conditions.MatchKeyword("run_id", currentRunId.ToString()) }
-            };
+                _log.LogInformation("No legacy points without run_id to remove.");
+                return;
+            }
 
-            var staleCount = await _qdrant.CountAsync(COLLECTION, staleFilter, cancellationToken: ct);
+            await _qdrant.DeleteAsync(COLLECTION, filter, cancellationToken: ct);
+            _log.LogInformation("🧹 Removed {Count} legacy point(s) with no run_id.", legacyCount);
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Failed to delete legacy points without run_id: {Message}", ex.Message);
+        }
+    }
+
+    private async Task DeleteOtherRunPointsAsync(Guid currentRunId, CancellationToken ct)
+    {
+        try
+        {
+            var filter = StaleCleanupFilter(currentRunId);
+            var staleCount = await _qdrant.CountAsync(COLLECTION, filter, cancellationToken: ct);
             if (staleCount == 0)
             {
                 _log.LogInformation("No stale points to remove for run {RunId}.", currentRunId);
                 return;
             }
 
-            await _qdrant.DeleteAsync(COLLECTION, staleFilter, cancellationToken: ct);
+            await _qdrant.DeleteAsync(COLLECTION, filter, cancellationToken: ct);
             _log.LogInformation("🧹 Removed {Count} stale point(s) not in run {RunId}.", staleCount, currentRunId);
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Failed to delete stale points for run {RunId}.", currentRunId);
+            _log.LogError(ex, "Failed to delete stale points for run {RunId}: {Message}", currentRunId, ex.Message);
+        }
+    }
+
+    // Ensures a keyword payload index exists on run_id so the filters above are efficient at scale.
+    // Called once per process from InitDatabase. Qdrant returns an error (not a no-op) when the index
+    // already exists, so that specific case is treated as success instead of logged as a failure.
+    private async Task EnsureRunIdPayloadIndexAsync()
+    {
+        try
+        {
+            await _qdrant.CreatePayloadIndexAsync(COLLECTION, RunIdField, PayloadSchemaType.Keyword);
+            _log.LogInformation("Ensured payload index on '{Field}'.", RunIdField);
+        }
+        catch (Exception ex) when (ex.Message.Contains("already exists", StringComparison.OrdinalIgnoreCase))
+        {
+            _log.LogInformation("Payload index on '{Field}' already exists.", RunIdField);
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Failed to ensure payload index on '{Field}': {Message}", RunIdField, ex.Message);
         }
     }
 
@@ -197,6 +258,8 @@ public class IndexerWorker : BackgroundService
             }
         }
         catch (Exception ex) { _log.LogError($"Qdrant Init Failed: {ex.Message}"); }
+
+        await EnsureRunIdPayloadIndexAsync();
     }
 
     private IEnumerable<string> Chunk(string text, int maxChars)
