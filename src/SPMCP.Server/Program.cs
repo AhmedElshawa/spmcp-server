@@ -447,10 +447,17 @@ public static class DebugRetrieveEndpoint
 
     public static void Map(IEndpointRouteBuilder app)
     {
-        app.MapGet("/debug/retrieve", async (string q, int top, [FromServices] RetrievalService retrieval, CancellationToken ct) =>
+        app.MapGet("/debug/retrieve", async (string q, int top, [FromServices] RetrievalService retrieval, [FromServices] ICallerContextProvider callerProvider, CancellationToken ct) =>
         {
+            // Caller identity is resolved server-side from the authenticated request (never from
+            // a query parameter), and passed into the same permission-trimmed RetrieveAsync used
+            // by sp_retrieve, so this debug view can never expose unauthorized candidates.
+            CallerContext caller;
+            try { caller = callerProvider.GetRequired(); }
+            catch (UnauthorizedAccessException) { return Results.Unauthorized(); }
+
             var topPassages = top > 0 ? top : 10;
-            var results = await retrieval.RetrieveAsync(q, "Documents", 100, topPassages, ct);
+            var results = await retrieval.RetrieveAsync(q, "Documents", 100, topPassages, caller, ct);
 
             var table = results
                 .GroupBy(r => r.ServerRelativeUrl)
@@ -469,6 +476,103 @@ public static class DebugRetrieveEndpoint
     }
 }
 
+// Resolves a candidate document's actual indexed/retrieved identity to a normalized key so
+// repeated chunks and duplicate references to the same file only need one permission check.
+// Never substitutes a different library's URL: it only strips the scheme/host, decodes, and
+// trims query/fragment from whatever path the candidate already carries. Returns null (fail
+// closed -- the caller must exclude the candidate) when the path cannot be resolved
+// unambiguously, e.g. malformed input or a path-traversal segment.
+public static class DocumentIdentityResolver
+{
+    public static string? Normalize(string? serverRelativeUrlOrAbsolute)
+    {
+        if (string.IsNullOrWhiteSpace(serverRelativeUrlOrAbsolute)) return null;
+
+        // Reject any raw ".." segment before Uri parsing: Uri silently collapses/resolves "..",
+        // which would otherwise let a crafted path normalize to (and have its permission checked
+        // against) a different document than the one the candidate actually named.
+        if (ContainsDotDotSegment(serverRelativeUrlOrAbsolute)) return null;
+
+        string path;
+        try
+        {
+            if (serverRelativeUrlOrAbsolute.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                serverRelativeUrlOrAbsolute.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                path = new Uri(serverRelativeUrlOrAbsolute).AbsolutePath;
+            }
+            else
+            {
+                // Server-relative input: resolve against a placeholder base purely so Uri parsing
+                // strips any query string/fragment and validates the path is well-formed.
+                path = new Uri(new Uri("http://local-placeholder/"), serverRelativeUrlOrAbsolute).AbsolutePath;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        string decoded;
+        try
+        {
+            // The indexer/KQL layer sometimes emits "~" in place of an encoded space (see
+            // GetValidUrl); fold that in before decoding so both forms collapse to one key.
+            decoded = Uri.UnescapeDataString(path.Replace("~", "%20"));
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(decoded)) return null;
+        if (decoded.Contains("..")) return null; // suspicious/ambiguous traversal -> fail closed
+
+        return decoded.TrimEnd('/');
+    }
+
+    private static bool ContainsDotDotSegment(string input) =>
+        input.Split('/', '\\').Any(segment => segment == ".." || segment.Equals("%2e%2e", StringComparison.OrdinalIgnoreCase));
+}
+
+// Pure, request-agnostic helpers for grouping retrieval candidates by distinct document and
+// applying a precomputed set of authorization decisions. Kept free of any SharePoint/HTTP
+// dependency so the grouping/filtering logic is independently unit-testable (same convention as
+// RetrievalService.SelectDiversePassages).
+public static class RetrievalAuthorizationFilter
+{
+    // One representative candidate per distinct, resolvable document. Candidates whose identity
+    // cannot be resolved unambiguously are omitted entirely (never grouped, never checked, never
+    // returned) rather than guessed at.
+    public static Dictionary<string, SpFileInfo> GroupDistinctDocuments(IEnumerable<SpFileInfo> candidates)
+    {
+        var byKey = new Dictionary<string, SpFileInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in candidates)
+        {
+            var key = DocumentIdentityResolver.Normalize(c.ServerRelativeUrl);
+            if (key == null) continue;
+            byKey.TryAdd(key, c);
+        }
+        return byKey;
+    }
+
+    // Keeps only candidates whose normalized document key maps to an explicit "true" decision.
+    // Any candidate with an unresolved identity, or whose key is missing from decisionsByKey
+    // (e.g. never checked), is excluded -- there is no backfill with unauthorized or unknown
+    // content.
+    public static List<SpFileInfo> Apply(IEnumerable<SpFileInfo> candidates, IReadOnlyDictionary<string, bool> decisionsByKey)
+    {
+        var kept = new List<SpFileInfo>();
+        foreach (var c in candidates)
+        {
+            var key = DocumentIdentityResolver.Normalize(c.ServerRelativeUrl);
+            if (key != null && decisionsByKey.TryGetValue(key, out var allowed) && allowed)
+                kept.Add(c);
+        }
+        return kept;
+    }
+}
+
 public class RetrievalService
 {
     public sealed record Passage(string Title, string Path, string ServerRelativeUrl, string Snippet, float Score = 0);
@@ -479,11 +583,15 @@ public class RetrievalService
     private readonly SharePointOptions _opt;
     private readonly SpmcpServerOptions _spmcp;
     private readonly ILogger<RetrievalService> _log;
+    private readonly ILoginNameMapper _loginMapper;
 
-    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcpOpt, ILogger<RetrievalService> log)
-    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _spmcp = spmcpOpt.Value; _log = log; }
+    public RetrievalService(SharePointService sp, SynonymService syn, BertEngine? bert, Qdrant.Client.QdrantClient qdrant, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcpOpt, ILogger<RetrievalService> log, ILoginNameMapper loginMapper)
+    { _sp = sp; _synonyms = syn; _bert = bert; _qdrant = qdrant; _opt = opt.Value; _spmcp = spmcpOpt.Value; _log = log; _loginMapper = loginMapper; }
 
-    public async Task<IReadOnlyList<Passage>> RetrieveAsync(string question, string libraryTitle, int topDocs, int topPassages, CancellationToken ct)
+    // caller is the identity already established by the McpUser-authenticated request (see
+    // ICallerContextProvider / CallerContext) -- never a value sourced from an MCP tool
+    // parameter. Passing a null caller always yields zero results (fail closed).
+    public async Task<IReadOnlyList<Passage>> RetrieveAsync(string question, string libraryTitle, int topDocs, int topPassages, CallerContext? caller, CancellationToken ct)
     {
         _log.LogInformation($"[SEARCH START] Processing: '{question}'");
 
@@ -524,6 +632,19 @@ public class RetrievalService
         var results = combinedFiles.Values.ToList();
 
         _log.LogInformation($"[HYBRID SEARCH] Candidates: {spResults.Count} SP files + {qdrantResults.Count} Vector files = {combinedFiles.Count} unique.");
+
+        // Permission gate: every candidate (from both Qdrant and SharePoint KQL -- the KQL branch
+        // runs under the service account and is NOT security-trimmed for the caller) must be
+        // authorized for the authenticated caller before any content is downloaded or scored.
+        // Fails closed: no caller, no mapped SharePoint login, or any per-document check failure
+        // all result in that document being excluded, never backfilled with unauthorized content.
+        var corrId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        results = await FilterAuthorizedAsync(results, caller, corrId, ct);
+        if (results.Count == 0)
+        {
+            _log.LogInformation("[RETRIEVE AUTHZ] corr={CorrId} result=no-authorized-candidates", corrId);
+            return Array.Empty<Passage>();
+        }
 
         var passages = new ConcurrentBag<Passage>();
         var maxConcurrency = 4;
@@ -571,6 +692,64 @@ public class RetrievalService
 
         _log.LogInformation($"[SEARCH DONE] Returning {finalResults.Count} passages.");
         return finalResults;
+    }
+
+    // Resolves the caller's SharePoint login and checks permission once per distinct candidate
+    // document (via RetrievalAuthorizationFilter.GroupDistinctDocuments), then keeps only the
+    // candidates belonging to an authorized document. Applied identically to both the Qdrant and
+    // SharePoint KQL branches, since neither is security-trimmed for the specific caller today.
+    // Checks are made against the masked site (_opt.SiteUrl) -- the library these candidates were
+    // actually indexed/retrieved from -- never the secure site, so masked/secure permission
+    // differences are respected rather than silently overridden.
+    private async Task<List<SpFileInfo>> FilterAuthorizedAsync(List<SpFileInfo> candidates, CallerContext? caller, string corrId, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+
+        if (caller == null)
+        {
+            _log.LogWarning("[RETRIEVE AUTHZ] corr={CorrId} reason=no-caller-identity", corrId);
+            return new List<SpFileInfo>();
+        }
+
+        var spLogin = _loginMapper.MapUpnToLogin(caller.Upn);
+        if (string.IsNullOrEmpty(spLogin))
+        {
+            _log.LogWarning("[RETRIEVE AUTHZ] corr={CorrId} oid={Oid} reason=login-mapping-failed", corrId, caller.Oid);
+            return new List<SpFileInfo>();
+        }
+
+        var distinctDocs = RetrievalAuthorizationFilter.GroupDistinctDocuments(candidates);
+
+        var decisions = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var failureCategories = new List<string>();
+        foreach (var kv in distinctDocs)
+        {
+            bool allowed;
+            try
+            {
+                allowed = await _sp.UserCanReadAsync(kv.Value.ServerRelativeUrl, spLogin, _opt.SiteUrl, ct);
+                if (!allowed) failureCategories.Add("denied-or-error");
+            }
+            catch
+            {
+                // Defense in depth: UserCanReadAsync already fails closed internally, but never
+                // let an unexpected exception here propagate into "treated as authorized".
+                allowed = false;
+                failureCategories.Add("check-threw");
+            }
+            decisions[kv.Key] = allowed;
+        }
+
+        var kept = RetrievalAuthorizationFilter.Apply(candidates, decisions);
+
+        sw.Stop();
+        var authorizedCount = decisions.Values.Count(v => v);
+        _log.LogInformation(
+            "[RETRIEVE AUTHZ] corr={CorrId} distinctDocs={Distinct} checks={Checks} authorized={Authorized} excluded={Excluded} passagesEligible={Eligible} durationMs={DurationMs} failureCategories={Categories}",
+            corrId, distinctDocs.Count, distinctDocs.Count, authorizedCount, distinctDocs.Count - authorizedCount,
+            kept.Count, sw.ElapsedMilliseconds, failureCategories.Count == 0 ? "none" : string.Join(",", failureCategories.Distinct()));
+
+        return kept;
     }
 
     // Per-file diversity over the final candidate passages: keep at most the two highest-scoring
@@ -828,8 +1007,34 @@ public sealed class SharePointTools
         _log.LogInformation($"[TOOL CALL] Copilot asked: '{question}'");
         try
         {
+            // Caller identity always comes from the authenticated request context (never a tool
+            // parameter) so retrieval can be trimmed to only what this specific user is
+            // authorized to read in SharePoint. Identity-resolution failure is treated the same
+            // as "no accessible matching documents" below -- neither discloses whether the
+            // failure was an identity problem or a genuine lack of authorized results.
+            CallerContext? caller;
+            try { caller = _caller.GetRequired(); }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"[RETRIEVE DENY] reason=unauthenticated: {ex.Message}");
+                caller = null;
+            }
+
             // 100 docs from SP to find outliers
-            var results = await _retrieval.RetrieveAsync(question, "Documents", 100, topPassages, ct);
+            var results = caller == null
+                ? Array.Empty<RetrievalService.Passage>()
+                : await _retrieval.RetrieveAsync(question, "Documents", 100, topPassages, caller, ct);
+
+            if (results.Count == 0)
+            {
+                return new
+                {
+                    ok = true,
+                    results = Array.Empty<object>(),
+                    message = "No accessible matching documents were found."
+                };
+            }
+
             return new
             {
                 ok = true,
@@ -1017,7 +1222,19 @@ public sealed class SharePointTools
     [McpServerTool(Name = "sp_list_files")]
     public async Task<object> ListFilesAsync(CancellationToken ct)
     {
-        var results = await _retrieval.RetrieveAsync("IsDocument:True", "Documents", 20, 1, ct);
+        // Same authenticated-caller + permission-trimmed pipeline as sp_retrieve: listing files
+        // must not reveal documents the caller is not authorized to read.
+        CallerContext? caller;
+        try { caller = _caller.GetRequired(); }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[LIST FILES DENY] reason=unauthenticated: {ex.Message}");
+            caller = null;
+        }
+
+        var results = caller == null
+            ? Array.Empty<RetrievalService.Passage>()
+            : await _retrieval.RetrieveAsync("IsDocument:True", "Documents", 20, 1, caller, ct);
         return new { ok = true, files = results.Select(r => new { name = r.Title, path = r.Path }).ToList() };
     }
 
@@ -1174,11 +1391,21 @@ public sealed class SharePointService
         return $"{secureSite}/_api/web/GetFileByServerRelativeUrl('{literalPath}')/ListItemAllFields/GetUserEffectivePermissions(@u)?@u='{loginEncoded}'";
     }
 
-    public async Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)
+    // Preserved for sp_reveal_original: permission check against the secure (unmasked) site,
+    // where the revealed original document actually lives.
+    public Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, CancellationToken ct)
+        => UserCanReadAsync(fileServerRelativeUrl, spLoginName, _opt.Value.SecureSiteUrl, ct);
+
+    // Retrieval trimming must check permissions against whichever site the candidate document was
+    // actually indexed/retrieved from (the masked site for sp_retrieve/debug-retrieve candidates),
+    // never silently substituting the secure site's permissions -- masked and secure libraries may
+    // intentionally carry different grants. Fails closed (returns false) on any error, timeout,
+    // missing document, or unrecognized response shape.
+    public async Task<bool> UserCanReadAsync(string fileServerRelativeUrl, string spLoginName, string siteBaseUrl, CancellationToken ct)
     {
         try
         {
-            var url = BuildUserEffectivePermissionsUrl(_opt.Value.SecureSiteUrl, fileServerRelativeUrl, spLoginName);
+            var url = BuildUserEffectivePermissionsUrl(siteBaseUrl, fileServerRelativeUrl, spLoginName);
 
             var doc = await _client.GetAsync(url, ct);
             if (!JsonHelpers.TryPath(doc.RootElement, "d.GetUserEffectivePermissions.Low", out var lowEl))
