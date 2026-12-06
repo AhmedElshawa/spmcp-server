@@ -37,3 +37,28 @@ Their original locations at the time of this import were:
   and `...\SPMCP\vocab.txt` (lab source folder; same binary also deployed under IIS
   on the lab server)
 - `SPMCP.Indexer`: `C:\1\2\2\SPMCP.Indexer\model.onnx` and `C:\1\2\2\SPMCP.Indexer\vocab.txt`
+
+## Tokenizer correctness fix (2026-12-06) — full re-index required
+
+Both `src/SPMCP.Indexer/BertEngine.cs` and the `BertEngine` class in
+`src/SPMCP.Server/Program.cs` previously called `BertTokenizer.Create(vocabPath)`
+with default options, and never added the `[CLS]` / `[SEP]` special tokens to
+the encoded sequence before running it through the ONNX model. This has been
+fixed in both places identically:
+
+- The tokenizer is now created with `new BertOptions { LowerCaseBeforeTokenization = false }`
+  so casing is preserved, matching mBERT-cased (lowercasing would make
+  distinctly-cased tokens, e.g. `"Omega"` vs. `"omega"`, tokenize identically,
+  which is wrong for a cased model).
+- `GenerateEmbedding` now explicitly builds `[CLS] <content ids, truncated to
+  510> [SEP]` (ids taken dynamically via `tokenizer.ClassificationTokenId` /
+  `tokenizer.SeparatorTokenId` — confirmed `101`/`102` against this vocab —
+  not hardcoded), instead of mean-pooling the content tokens alone.
+
+**A full re-index is required after this change.** Every vector already
+upserted into Qdrant was produced without `[CLS]`/`[SEP]` in the pooled
+sequence, so it occupies a different point in embedding space than a vector
+produced by the corrected code for the same text. Re-run `SPMCP.Indexer`
+against the target Qdrant collection to replace the old vectors; do not serve
+production search results from a collection that mixes pre-fix and post-fix
+vectors.
