@@ -850,6 +850,38 @@ assumption to confirm during lab validation (10.9, step 3).
   exclusive lock on a `<path>.lock` sibling file at startup; a second instance pointed at the same
   checkpoint path fails to start rather than silently racing to advance the same checkpoint.
 
+## 11. Lab validation 2026-12-07
+
+**Environment:** SharePoint Server (on-prem), library "Documents", Qdrant 1.16.1 on a
+Docker-managed volume, 22 supported documents / 87 points baseline.
+
+**Change-tracking API:** `GetListItemChangesSinceToken`, JSON body with `QueryOptions` as a
+single well-formed `<QueryOptions>TRUE</QueryOptions>` element, `Content-Type:
+application/json;odata=verbose`, `X-RequestDigest` from a fresh `_api/contextinfo` call; verified
+HTTP 200.
+
+**Results:**
+
+- Full crawl: 24 files found, 22 indexed, 2 skipped (`.cer`/`.pfx`), 87 points, ~12 s.
+- No-change incremental cycle: 247 ms, zero downloads/embeddings.
+- Add: `documents_added=1`, 88 points.
+- Modify: `documents_modified=1`.
+- Shrink (11 → 1 chunks): 10 excess chunks removed, 98 → 88 points.
+- Delete: `documents_deleted=1`, 87 points.
+- Rename: `documents_renamed_or_moved=1`, single point under the new path, none under the old
+  path.
+- Checkpoint advanced and saved at every successful step.
+- A failed download (HTTP 400, caused by a path missing its leading slash) left the checkpoint
+  unchanged and was retried successfully after the path-normalization fix.
+
+**Not validated:**
+
+- Move between folders/libraries.
+- Pagination beyond one page.
+- Change-token expiry / full reconciliation.
+- Concurrent editors.
+- Libraries larger than the lab's.
+
 ### 10.8 Automated test coverage (what was and was not unit-tested)
 
 This codebase's established convention (see `IndexerStalePointFilterTests.cs`,
