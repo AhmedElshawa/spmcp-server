@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using SPMCP.Indexer;
+using SPMCP.Indexer.ChangeTracking;
 using System.Net;
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -15,6 +16,16 @@ builder.Services.AddOptions<SharePointOptions>().Configure(cfg => {
     cfg.Domain = c["SP:Domain"];
     cfg.Username = c["SP:Username"];
     cfg.Password = c["SP:Password"];
+    cfg.IncrementalCrawlEnabled = bool.TryParse(c["SP:IncrementalCrawlEnabled"], out var inc) && inc;
+    cfg.CheckpointPath = c["SP:CheckpointPath"] ?? Path.Combine(AppContext.BaseDirectory, "checkpoint", "indexer-checkpoint.json");
+});
+
+// Checkpoint store location is configurable and intentionally kept outside any publish output
+// directory by default (publish/ is wiped/replaced on every publish); override via
+// SP:CheckpointPath for production deployments.
+builder.Services.AddSingleton<CheckpointStore>(sp => {
+    var opt = sp.GetRequiredService<IOptions<SharePointOptions>>().Value;
+    return new CheckpointStore(opt.CheckpointPath);
 });
 
 // 2. HTTP Client (Auth)
@@ -58,4 +69,6 @@ public sealed class SharePointOptions
     public string? Username { get; set; }
     public string? Password { get; set; }
     public string DefaultLibraryTitle { get; set; } = "Documents";
+    public bool IncrementalCrawlEnabled { get; set; }
+    public string CheckpointPath { get; set; } = "";
 }
