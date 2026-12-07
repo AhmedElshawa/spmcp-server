@@ -187,5 +187,52 @@ public class SharePointDocumentEnumerationTests
         Assert.Empty(files);
         Assert.Null(next);
     }
+
+    // IsUnderSecurePath: per-document safeguard used by GetAllDocumentsAsync and
+    // ApplyIncrementalChangesAsync, independent of the startup overlap guard
+    // (IndexerWorker.CrawlRootOverlapsSecureSite). Exercises a path directly under the secured
+    // site and an Arabic-named path under it, matching the real root-site-collection +
+    // /sites/secured topology reported for this environment.
+
+    [Fact]
+    public void IsUnderSecurePath_PathUnderSecureSite_ReturnsTrue()
+    {
+        Assert.True(SpSvc.IsUnderSecurePath(
+            "/sites/secured/Documents/confidential.docx",
+            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+    }
+
+    [Fact]
+    public void IsUnderSecurePath_ArabicNamedPathUnderSecureSite_ReturnsTrue()
+    {
+        Assert.True(SpSvc.IsUnderSecurePath(
+            "/sites/secured/Documents/تقرير.pdf",
+            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+    }
+
+    [Fact]
+    public void IsUnderSecurePath_PathOutsideSecureSite_ReturnsFalse()
+    {
+        Assert.False(SpSvc.IsUnderSecurePath(
+            "/Documents/Report.docx",
+            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+    }
+
+    [Fact]
+    public void IsUnderSecurePath_NoSecureSiteConfigured_ReturnsFalse()
+    {
+        Assert.False(SpSvc.IsUnderSecurePath("/sites/secured/Documents/confidential.docx", null));
+        Assert.False(SpSvc.IsUnderSecurePath("/sites/secured/Documents/confidential.docx", ""));
+    }
+
+    [Fact]
+    public void IsUnderSecurePath_SimilarButDistinctSitePrefix_ReturnsFalse()
+    {
+        // "/sites/secured-archive" must not be treated as under "/sites/secured" merely because
+        // it shares a string prefix without a path separator boundary.
+        Assert.False(SpSvc.IsUnderSecurePath(
+            "/sites/secured-archive/Documents/Report.docx",
+            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+    }
 }
 

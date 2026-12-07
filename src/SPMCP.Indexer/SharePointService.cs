@@ -22,9 +22,17 @@ namespace SPMCP.Indexer
         public Task<string> GetListIdAsync(string libraryTitle, CancellationToken ct) => _client.GetListIdAsync(libraryTitle, ct);
 
         // Add this to SharePointService class
-        public async Task<List<SpFileInfo>> GetAllDocumentsAsync(string libraryTitle, CancellationToken ct)
+        //
+        // secureSiteUrl (optional): when supplied, any document whose ServerRelativeUrl falls
+        // under the secured site's server-relative path is excluded here -- a per-document,
+        // path-based safeguard that does not depend on the SiteUrl/SecureSiteUrl startup overlap
+        // guard in IndexerWorker (which only validates the configured crawl root itself, not each
+        // enumerated item). This is the backstop if a library somehow surfaces rows whose path
+        // reaches into the secured site.
+        public async Task<(List<SpFileInfo> Files, int ExcludedSecureCount)> GetAllDocumentsAsync(string libraryTitle, CancellationToken ct, string? secureSiteUrl = null)
         {
             var list = new List<SpFileInfo>();
+            var excludedSecure = 0;
             // FileLeafRef/FileRef are not reliably projected on this environment's default view
             // (confirmed cause of "Found 0 files": every row threw when read and the per-item
             // catch below silently swallowed it). File/Name and File/ServerRelativeUrl (via
@@ -40,10 +48,44 @@ namespace SPMCP.Indexer
             {
                 var doc = await _client.GetAsync(url, ct);
                 var (pageFiles, nextUrl) = ParseDocumentsPage(doc);
-                list.AddRange(pageFiles);
+                foreach (var file in pageFiles)
+                {
+                    if (IsUnderSecurePath(file.ServerRelativeUrl, secureSiteUrl))
+                    {
+                        excludedSecure++;
+                        _log.LogWarning("Skipping document under secured site path, excluded from crawl: {Path}", file.ServerRelativeUrl);
+                        continue;
+                    }
+                    list.Add(file);
+                }
                 url = nextUrl;
             }
-            return list;
+            return (list, excludedSecure);
+        }
+
+        // Pure predicate: does serverRelativeUrl fall under the secured site identified by
+        // secureSiteUrl (the raw SP:SecureSiteUrl config value, absolute or already
+        // server-relative)? Deliberately independent of IndexerWorker.CrawlRootOverlapsSecureSite
+        // (which compares SiteUrl/SecureSiteUrl as whole site roots at startup): this runs
+        // per-document against the path SharePoint actually returned, so it still protects even if
+        // a document's real path diverges from the configured site roots. Static + pure so it is
+        // unit-testable without a live SharePoint response.
+        public static bool IsUnderSecurePath(string? serverRelativeUrl, string? secureSiteUrl)
+        {
+            if (string.IsNullOrWhiteSpace(serverRelativeUrl) || string.IsNullOrWhiteSpace(secureSiteUrl))
+                return false;
+
+            string prefix;
+            if (Uri.TryCreate(secureSiteUrl, UriKind.Absolute, out var uri))
+                prefix = uri.AbsolutePath.TrimEnd('/');
+            else
+                prefix = secureSiteUrl.TrimEnd('/');
+
+            if (string.IsNullOrEmpty(prefix)) return false;
+
+            var path = serverRelativeUrl.TrimEnd('/');
+            return path.Equals(prefix, StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase);
         }
 
         // Pure JSON-parsing core of GetAllDocumentsAsync, pulled out so it can be exercised

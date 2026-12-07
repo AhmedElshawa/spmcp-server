@@ -61,7 +61,13 @@ public class IndexerWorker : BackgroundService
 
     private const int EmbedVersion = 2;
 
-    // Stage 6 safety guard: refuse to start if the crawl root overlaps the secured (never-to-be-indexed) site.
+    // Stage 6 safety guard: refuse to start if the crawl root is the secured (never-to-be-indexed)
+    // site, or is nested inside it. All SharePoint REST calls in this client (SharePointClient.cs)
+    // are relative to SiteUrl's own "_api/web" and never cross into a different site/web, so a
+    // SecureSiteUrl that is a *subsite of* SiteUrl can never actually be reached by the crawler --
+    // only SiteUrl being equal to, or inside, SecureSiteUrl is an actual risk. That asymmetric check
+    // is intentional; do not restore the symmetric (bidirectional) check that used to reject the
+    // normal "root site collection + secured subsite" topology as a false positive.
     // Static + pure so it is unit-testable without constructing the whole worker (which needs a live BertEngine).
     public static bool CrawlRootOverlapsSecureSite(string? siteUrl, string? secureSiteUrl)
     {
@@ -71,8 +77,7 @@ public class IndexerWorker : BackgroundService
 
         var siteRoot = site + "/";
         var secureRoot = secure + "/";
-        return siteRoot.StartsWith(secureRoot, StringComparison.OrdinalIgnoreCase)
-            || secureRoot.StartsWith(siteRoot, StringComparison.OrdinalIgnoreCase);
+        return siteRoot.StartsWith(secureRoot, StringComparison.OrdinalIgnoreCase);
     }
 
     // Filter matching every Qdrant point for one document URL, regardless of run_id or
@@ -247,7 +252,7 @@ public class IndexerWorker : BackgroundService
         var runId = Guid.NewGuid();
         bool cycleFailed = false;
         var itemUrls = new Dictionary<int, string>();
-        int added = 0, unsupported = 0, chunksIndexed = 0;
+        int added = 0, unsupported = 0, chunksIndexed = 0, excludedSecure = 0;
 
         string? startToken = null;
         if (_incrementalEnabled)
@@ -271,7 +276,8 @@ public class IndexerWorker : BackgroundService
         {
             _log.LogInformation("crawl_mode=Full run_id={RunId}", runId);
 
-            var files = await _sp.GetAllDocumentsAsync(_libraryName, ct);
+            var (files, excludedCount) = await _sp.GetAllDocumentsAsync(_libraryName, ct, _opt.SecureSiteUrl);
+            excludedSecure = excludedCount;
             _log.LogInformation("📂 Found {Count} files in library.", files.Count);
 
             foreach (var file in files)
@@ -301,8 +307,8 @@ public class IndexerWorker : BackgroundService
         await DeleteStalePointsAsync(runId, ct);
 
         _log.LogInformation(
-            "crawl_mode=Full documents_added={Added} documents_unsupported_or_empty={Unsupported} embeddings_generated={Embeddings} qdrant_points_upserted={Points}",
-            added, unsupported, chunksIndexed, chunksIndexed);
+            "crawl_mode=Full documents_added={Added} documents_unsupported_or_empty={Unsupported} documents_excluded_secure={ExcludedSecure} embeddings_generated={Embeddings} qdrant_points_upserted={Points}",
+            added, unsupported, excludedSecure, chunksIndexed, chunksIndexed);
 
         if (!_incrementalEnabled) return;
 
@@ -395,11 +401,11 @@ public class IndexerWorker : BackgroundService
             return;
         }
 
-        var (added, modified, deleted, renamed, skipped, hadFailures) = await ApplyIncrementalChangesAsync(result.Rows, checkpoint.ItemUrls, ct);
+        var (added, modified, deleted, renamed, skipped, excludedSecure, hadFailures) = await ApplyIncrementalChangesAsync(result.Rows, checkpoint.ItemUrls, ct);
 
         _log.LogInformation(
-            "crawl_mode=Incremental documents_added={Added} documents_modified={Modified} documents_deleted={Deleted} documents_renamed_or_moved={Renamed} documents_skipped={Skipped} previous_checkpoint={Previous} new_checkpoint={New}",
-            added, modified, deleted, renamed, skipped, checkpoint.ChangeToken, result.LastChangeToken);
+            "crawl_mode=Incremental documents_added={Added} documents_modified={Modified} documents_deleted={Deleted} documents_renamed_or_moved={Renamed} documents_skipped={Skipped} documents_excluded_secure={ExcludedSecure} previous_checkpoint={Previous} new_checkpoint={New}",
+            added, modified, deleted, renamed, skipped, excludedSecure, checkpoint.ChangeToken, result.LastChangeToken);
 
         if (hadFailures)
         {
@@ -419,10 +425,14 @@ public class IndexerWorker : BackgroundService
     // the caller to withhold the checkpoint advance so the whole batch (including any row that did
     // succeed) is safely retried next cycle -- safe because point IDs are content-independent, so
     // redoing an already-applied Add/Modify/Delete/Rename is always an idempotent no-op.
-    private async Task<(int Added, int Modified, int Deleted, int Renamed, int Skipped, bool HadFailures)> ApplyIncrementalChangesAsync(
+    //
+    // Index/RenameThenIndex targets are additionally checked against SecureSiteUrl here (the same
+    // per-document, path-based safeguard as GetAllDocumentsAsync) before any download/embed/upsert
+    // happens -- a renamed/moved document can arrive at a path the full crawl never saw.
+    private async Task<(int Added, int Modified, int Deleted, int Renamed, int Skipped, int ExcludedSecure, bool HadFailures)> ApplyIncrementalChangesAsync(
         IReadOnlyList<SpChangeRow> rows, Dictionary<int, string> itemUrls, CancellationToken ct)
     {
-        int added = 0, modified = 0, deleted = 0, renamed = 0, skipped = 0;
+        int added = 0, modified = 0, deleted = 0, renamed = 0, skipped = 0, excludedSecure = 0;
         bool hadFailures = false;
 
         // Deduplicate: the same item ID appearing more than once in one response collapses to a
@@ -452,12 +462,25 @@ public class IndexerWorker : BackgroundService
 
                     case ChangeAction.RenameThenIndex:
                         await DeleteDocumentPointsAsync(classified.OldUrl!, ct);
+                        if (SharePointService.IsUnderSecurePath(classified.NewUrl, _opt.SecureSiteUrl))
+                        {
+                            itemUrls.Remove(row.ItemId);
+                            excludedSecure++;
+                            _log.LogWarning("Skipping rename/move target under secured site path, excluded from crawl: {Path}", classified.NewUrl);
+                            break;
+                        }
                         await ProcessDocumentAsync(classified.Title ?? row.FileLeafRef ?? "", classified.NewUrl!, Guid.NewGuid(), ct);
                         itemUrls[row.ItemId] = classified.NewUrl!;
                         renamed++;
                         break;
 
                     case ChangeAction.Index:
+                        if (SharePointService.IsUnderSecurePath(classified.NewUrl, _opt.SecureSiteUrl))
+                        {
+                            excludedSecure++;
+                            _log.LogWarning("Skipping document under secured site path, excluded from crawl: {Path}", classified.NewUrl);
+                            break;
+                        }
                         await ProcessDocumentAsync(classified.Title ?? row.FileLeafRef ?? "", classified.NewUrl!, Guid.NewGuid(), ct);
                         if (classified.OldUrl == null) added++; else modified++;
                         itemUrls[row.ItemId] = classified.NewUrl!;
@@ -471,7 +494,7 @@ public class IndexerWorker : BackgroundService
             }
         }
 
-        return (added, modified, deleted, renamed, skipped, hadFailures);
+        return (added, modified, deleted, renamed, skipped, excludedSecure, hadFailures);
     }
 
     // Shared single-document pipeline: download, extract, chunk, embed, upsert. Preserves the
