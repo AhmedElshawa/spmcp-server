@@ -108,18 +108,24 @@ namespace SPMCP.Indexer
         }
 
         // Pure body-construction helper, extracted so the exact serialized JSON sent to SharePoint
-        // can be asserted in tests without a live HTTP call. The non-paging shape
-        // (QueryOptions:"TRUE", a literal string rather than XML, plus an explicit empty "Query")
-        // is the exact structure independently verified against this environment's live SharePoint
-        // REST API to return HTTP 200; the previous body omitted "Query" entirely and always wrapped
-        // QueryOptions in XML even with nothing to page through, which this environment rejected
-        // with HTTP 400. When a continuation (pagingInfo) is present, QueryOptions still carries the
-        // <Paging ListItemCollectionPositionNext=".."/> XML this API documents for continuing a
-        // change query -- that path was not independently live-validated; see
-        // docs/INCREMENTAL_CRAWL_DESIGN.md "Known limitations".
+        // can be asserted in tests without a live HTTP call. A raw capture of the live outgoing
+        // request showed QueryOptions serialized as the bare literal string "TRUE" -- no XML
+        // wrapper -- which SharePoint's GetListItemChangesSinceToken rejects with HTTP 500 ("Data
+        // at the root level is invalid"); a body with QueryOptions as a bare "TRUE" has never
+        // returned 200 in this environment, so no such fallback is kept. This API's documented
+        // contract requires QueryOptions to be exactly one well-formed <QueryOptions> XML element,
+        // always, even when there is nothing to page through -- never substituted with a bare
+        // "TRUE"/boolean-like placeholder -- and the resulting XML string passed to
+        // JsonSerializer.Serialize verbatim: no tag stripping, no additional XML/HTML encoding, no
+        // "innerText" extraction. QueryOptions is built exactly once via BuildQueryOptionsXml below,
+        // which both produces and returns the single <QueryOptions> root element directly (the
+        // paging branch adds the <Paging> child inside that same element rather than wrapping it a
+        // second time). The anonymous object below is serialized with System.Text.Json's default
+        // encoder, which escapes '<'/'>' as \u003C/\u003E in the JSON output; SharePoint decodes
+        // JSON before parsing the embedded XML, so the escaped form is equivalent to the literal
+        // angle brackets on the wire.
         public static string BuildChangesSinceTokenRequestBody(string? changeToken, string? pagingInfo = null)
         {
-            object queryOptions = string.IsNullOrEmpty(pagingInfo) ? "TRUE" : BuildQueryOptionsXml(pagingInfo);
             var bodyObj = new
             {
                 query = new
@@ -127,12 +133,15 @@ namespace SPMCP.Indexer
                     __metadata = new { type = "SP.ChangeLogItemQuery" },
                     ChangeToken = changeToken,
                     Query = "",
-                    QueryOptions = queryOptions
+                    QueryOptions = BuildQueryOptionsXml(pagingInfo)
                 }
             };
             return JsonSerializer.Serialize(bodyObj);
         }
 
+        // Returns the single, well-formed <QueryOptions> root element required by
+        // GetListItemChangesSinceToken. IncludeMandatoryColumns is TRUE (not FALSE) -- independently
+        // verified as required in this environment to include file metadata on changed/added rows.
         // NOTE: multi-page continuation via Paging/ListItemCollectionPositionNext was NOT
         // independently live-validated against this environment; see
         // docs/INCREMENTAL_CRAWL_DESIGN.md "Known limitations".
@@ -141,7 +150,7 @@ namespace SPMCP.Indexer
             var paging = string.IsNullOrEmpty(pagingInfo)
                 ? ""
                 : $"<Paging ListItemCollectionPositionNext=\"{System.Security.SecurityElement.Escape(pagingInfo)}\" />";
-            return $"<QueryOptions><IncludeMandatoryColumns>FALSE</IncludeMandatoryColumns>{paging}</QueryOptions>";
+            return $"<QueryOptions><IncludeMandatoryColumns>TRUE</IncludeMandatoryColumns>{paging}</QueryOptions>";
         }
 
         private async Task<string> GetFormDigestAsync(CancellationToken ct)
