@@ -42,6 +42,18 @@ public class IndexerWorker : BackgroundService
         return new Guid(hash);
     }
 
+    // embed_version 2: the text actually embedded is prefixed with the file's name (without
+    // extension) so a chunk's vector carries document-identity signal, not just its own content.
+    // payload.content (see below) still stores the bare chunk, unaffected by this prefix.
+    // Static + pure so it is unit-testable without constructing the whole worker.
+    public static string BuildEmbedText(string fileTitle, string chunk)
+    {
+        var stem = Path.GetFileNameWithoutExtension(fileTitle ?? string.Empty);
+        return $"{stem}\n{chunk}";
+    }
+
+    private const int EmbedVersion = 2;
+
     // Stage 6 safety guard: refuse to start if the crawl root overlaps the secured (never-to-be-indexed) site.
     // Static + pure so it is unit-testable without constructing the whole worker (which needs a live BertEngine).
     public static bool CrawlRootOverlapsSecureSite(string? siteUrl, string? secureSiteUrl)
@@ -107,7 +119,9 @@ public class IndexerWorker : BackgroundService
                         // 4. Chunk & Embed (Same logic as MCP)
                         foreach (var chunk in Chunk(text, 1000)) // 1000 chars per chunk
                         {
-                            var vector = _bert.GenerateEmbedding(chunk);
+                            // embed_version 2: embed the title-prefixed text; payload.content keeps the bare chunk.
+                            var embedText = BuildEmbedText(file.Title, chunk);
+                            var vector = _bert.GenerateEmbedding(embedText);
 
                             // Stable per-chunk ID: a rerun upserts over the same points instead of duplicating.
                             var pointId = ComputePointId(file.ServerRelativeUrl, chunkId);
@@ -123,7 +137,8 @@ public class IndexerWorker : BackgroundService
                                     ["content"] = chunk,
                                     ["run_id"] = runId.ToString(),
                                     ["chunk_index"] = chunkId,
-                                    ["indexed_utc"] = indexedUtc
+                                    ["indexed_utc"] = indexedUtc,
+                                    ["embed_version"] = EmbedVersion
                                 }
                             };
                             points.Add(point);

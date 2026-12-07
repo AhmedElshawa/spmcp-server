@@ -21,6 +21,8 @@ target. Not included in this repository.
 
 Validated 2026-12-06 on the re-indexed 87-point collection (cased mBERT tokenizer, [CLS]/[SEP]): English→English, Arabic→English, Arabic→Arabic and typo-tolerant Arabic queries. Per-user secure links validated with two Entra-Connect-synced users: owner-bound, single-use, cross-user 403, and SharePoint permission deny on a trimmed file (also observed for an unprivileged tenant admin). Note: Copilot Studio's orchestrator may translate tool arguments; the sp_retrieve 'question' parameter description must instruct verbatim pass-through and topPassages should be 10.
 
+embed_version 2 (title-prefixed chunk text) introduced 2026-12-06; a full re-index is required.
+
 ## Model/vocab files excluded from this repository
 
 `model.onnx`, `vocab.txt`, and onnxruntime native binaries are excluded from the

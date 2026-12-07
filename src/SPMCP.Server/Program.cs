@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -271,6 +272,7 @@ app.MapGet($"/{securePathPrefix}/{{id}}", (string id, HttpContext http, SecureLi
 // MCP endpoint: now requires a validated delegated user token (see "McpUser" policy above).
 app.MapMcp("/mcp/stream").RequireAuthorization("McpUser");
 app.MapGet("/healthz", () => Results.Ok(new { status = "ok" })).AllowAnonymous();
+DebugRetrieveEndpoint.Map(app);
 
 app.Run();
 
@@ -433,6 +435,40 @@ public class SynonymService
 // ------------------------------------------------------------
 // 4. RETRIEVAL SERVICE (The Brain)
 // ------------------------------------------------------------
+// Debug/smoke-test endpoint backing tools/retrieval-smoke.ps1: returns per-file best score and
+// passage count for a query so diversity can be eyeballed without a full MCP client round-trip.
+// Guarded by the same policy as the MCP endpoint, since it can trigger downloads of arbitrary
+// document content for anyone holding a valid McpUser token. A separate static class (rather than
+// an inline lambda in Program.cs) so its authorization metadata can be asserted in a unit test
+// without hosting the full app / Azure AD configuration.
+public static class DebugRetrieveEndpoint
+{
+    public const string RequiredPolicy = "McpUser";
+
+    public static void Map(IEndpointRouteBuilder app)
+    {
+        app.MapGet("/debug/retrieve", async (string q, int top, [FromServices] RetrievalService retrieval, CancellationToken ct) =>
+        {
+            var topPassages = top > 0 ? top : 10;
+            var results = await retrieval.RetrieveAsync(q, "Documents", 100, topPassages, ct);
+
+            var table = results
+                .GroupBy(r => r.ServerRelativeUrl)
+                .Select(g => new
+                {
+                    file = g.Key,
+                    title = g.First().Title,
+                    bestScore = g.Max(p => p.Score),
+                    passageCount = g.Count()
+                })
+                .OrderByDescending(x => x.bestScore)
+                .ToList();
+
+            return Results.Ok(table);
+        }).RequireAuthorization(RequiredPolicy);
+    }
+}
+
 public class RetrievalService
 {
     public sealed record Passage(string Title, string Path, string ServerRelativeUrl, string Snippet, float Score = 0);
@@ -464,14 +500,18 @@ public class RetrievalService
         var spTask = _sp.SearchFilesAsync(kql, 100, ct);
 
         // B. Semantic Search (Qdrant)
+        // Fixed top-40 window regardless of topPassages: per-file diversity below depends on this
+        // window not being dominated by a single long document before the cap is even applied.
         var qdrantTask = (qVector != null)
-            ? SearchVectorsAsync(qVector, 100, ct) // Call the helper using the new Qdrant Client
+            ? SearchVectorsAsync(qVector, 40, ct) // Call the helper using the new Qdrant Client
             : Task.FromResult(new List<SpFileInfo>());
 
         // 2. Await both searches in parallel
         await Task.WhenAll(spTask, qdrantTask);
 
-        var spResults = spTask.Result;
+        // SearchVectorsAsync already caps at 2 hits per payload.url (highest-scoring two).
+        // Apply the same cap to the SharePoint KQL hits, which are already relevance-ordered.
+        var spResults = CapPerFile(spTask.Result, 2);
         var qdrantResults = qdrantTask.Result;
 
         // 3. Merge Results (Union)
@@ -521,14 +561,58 @@ public class RetrievalService
         });
         await Task.WhenAll(tasks);
 
-        // 5. Final Sort & Return
-        var finalResults = passages
-            .OrderByDescending(x => x.Score)
-            .Take(topPassages)
-            .ToList();
+        // 5. Final Sort & Return: diversify across distinct files so a handful of long documents
+        // cannot fill every slot and crowd out single-chunk documents that only have one match.
+        var finalResults = SelectDiversePassages(passages, topPassages);
+
+        var qLogSnippet = question.Length > 40 ? question.Substring(0, 40) : question;
+        _log.LogInformation("[RETRIEVE] q='{Query}' qdrantHits={QdrantHits} kqlHits={KqlHits} files={Files} returned={Returned}",
+            qLogSnippet, qdrantResults.Count, spResults.Count, combinedFiles.Count, finalResults.Count);
 
         _log.LogInformation($"[SEARCH DONE] Returning {finalResults.Count} passages.");
         return finalResults;
+    }
+
+    // Per-file diversity over the final candidate passages: keep at most the two highest-scoring
+    // chunks per file, then fill topPassages by taking the best chunk from each distinct file
+    // (descending score) before using any file's second chunk. This guarantees up to topPassages
+    // distinct files are represented whenever that many files have at least one hit, instead of a
+    // handful of long documents (many high-scoring chunks each) crowding out single-chunk files.
+    // Static + pure so it is unit-testable without constructing the whole service.
+    public static List<Passage> SelectDiversePassages(IEnumerable<Passage> passages, int topPassages)
+    {
+        var byFile = passages
+            .GroupBy(p => p.ServerRelativeUrl)
+            .Select(g => g.OrderByDescending(p => p.Score).Take(2).ToList())
+            .ToList();
+
+        var firstChoice = byFile.Select(g => g[0]).OrderByDescending(p => p.Score).ToList();
+        var secondChoice = byFile.Where(g => g.Count > 1).Select(g => g[1]).OrderByDescending(p => p.Score).ToList();
+
+        var result = firstChoice.Take(topPassages).ToList();
+        if (result.Count < topPassages)
+        {
+            result.AddRange(secondChoice.Take(topPassages - result.Count));
+        }
+        return result;
+    }
+
+    // Applies a per-file hit cap to a relevance-ordered candidate list (keeps the first N
+    // occurrences per ServerRelativeUrl, i.e. the highest-scoring ones when the input is already
+    // sorted by relevance, as both the SharePoint KQL and Qdrant results are).
+    private static List<SpFileInfo> CapPerFile(IEnumerable<SpFileInfo> items, int maxPerFile)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var kept = new List<SpFileInfo>();
+        foreach (var item in items)
+        {
+            var key = item.ServerRelativeUrl;
+            counts.TryGetValue(key, out var count);
+            if (count >= maxPerFile) continue;
+            counts[key] = count + 1;
+            kept.Add(item);
+        }
+        return kept;
     }
 
     // --- HELPER METHOD (MUST BE ADDED TO RetrievalService.cs) ---
@@ -587,9 +671,13 @@ public class RetrievalService
             );
 
             // 2. Safe Payload Extraction (Defensive)
+            // Group raw hits by payload.url and keep at most the two highest-scoring chunks per
+            // file, so a single long document can't consume the whole top-N hit window and crowd
+            // out genuinely-matching single-chunk documents.
+            var perFileCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var validResults = new List<SpFileInfo>();
 
-            foreach (var point in results)
+            foreach (var point in results.OrderByDescending(p => p.Score))
             {
                 // Check for Title keys
                 string title = point.Payload.ContainsKey("filename") ? point.Payload["filename"].StringValue :
@@ -600,10 +688,13 @@ public class RetrievalService
                              point.Payload.ContainsKey("path") ? point.Payload["path"].StringValue :
                              point.Payload.ContainsKey("ServerRelativeUrl") ? point.Payload["ServerRelativeUrl"].StringValue : "";
 
-                if (!string.IsNullOrEmpty(url))
-                {
-                    validResults.Add(new SpFileInfo(title, url, url));
-                }
+                if (string.IsNullOrEmpty(url)) continue;
+
+                perFileCounts.TryGetValue(url, out var count);
+                if (count >= 2) continue;
+                perFileCounts[url] = count + 1;
+
+                validResults.Add(new SpFileInfo(title, url, url));
             }
 
             return validResults;
