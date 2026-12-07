@@ -25,49 +25,82 @@ namespace SPMCP.Indexer
         public async Task<List<SpFileInfo>> GetAllDocumentsAsync(string libraryTitle, CancellationToken ct)
         {
             var list = new List<SpFileInfo>();
-            // Id/GUID/FSObjType are needed to build the item-id->url checkpoint map and to skip
-            // folder rows; $top bounds each page below SharePoint's default list-view threshold
+            // FileLeafRef/FileRef are not reliably projected on this environment's default view
+            // (confirmed cause of "Found 0 files": every row threw when read and the per-item
+            // catch below silently swallowed it). File/Name and File/ServerRelativeUrl (via
+            // $expand=File) is the structure independently verified against the live SharePoint
+            // REST API to return all documents. Id/GUID/FSObjType are kept: they back the stable
+            // item-id->url checkpoint map and folder-row skipping, and were never implicated in
+            // the failure. $top bounds each page below SharePoint's default list-view threshold
             // while __next (below) follows further pages instead of silently truncating large
-            // libraries, which the prior unpaginated query did.
-            string? url = $"_api/web/lists/getbytitle('{libraryTitle}')/items?$select=Id,GUID,FileLeafRef,FileRef,FSObjType,ServerRedirectedEmbedUri&$expand=File&$top=2000";
+            // libraries.
+            string? url = $"_api/web/lists/getbytitle('{libraryTitle}')/items?$select=Id,GUID,FSObjType,File/Name,File/ServerRelativeUrl&$expand=File&$top=2000";
 
             while (!string.IsNullOrEmpty(url))
             {
                 var doc = await _client.GetAsync(url, ct);
-                var root = doc.RootElement;
-                url = null;
-
-                if (!root.TryGetProperty("d", out var d)) break;
-
-                if (d.TryGetProperty("results", out var results))
-                {
-                    foreach (var item in results.EnumerateArray())
-                    {
-                        try
-                        {
-                            if (item.TryGetProperty("FSObjType", out var fsoProp) && fsoProp.GetString() == "1")
-                                continue; // folder, not a document
-
-                            var name = item.GetProperty("FileLeafRef").GetString() ?? "";
-                            var path = item.GetProperty("FileRef").GetString() ?? "";
-                            int? itemId = item.TryGetProperty("Id", out var idProp) && idProp.TryGetInt32(out var idVal) ? idVal : null;
-                            string? uniqueId = item.TryGetProperty("GUID", out var guidProp) ? guidProp.GetString() : null;
-                            // Use path as ServerRelativeUrl
-                            if (!string.IsNullOrEmpty(name)) list.Add(new SpFileInfo(name, path, path, itemId, uniqueId));
-                        }
-                        catch { }
-                    }
-                }
-
-                // odata=verbose paging marker: SharePoint returns the next page's absolute URL here
-                // when the result set was truncated by $top/the list-view threshold.
-                if (d.TryGetProperty("__next", out var nextProp))
-                {
-                    var next = nextProp.GetString();
-                    if (!string.IsNullOrEmpty(next)) url = next;
-                }
+                var (pageFiles, nextUrl) = ParseDocumentsPage(doc);
+                list.AddRange(pageFiles);
+                url = nextUrl;
             }
             return list;
+        }
+
+        // Pure JSON-parsing core of GetAllDocumentsAsync, pulled out so it can be exercised
+        // directly against recorded/synthetic SharePoint responses without a live HTTP call
+        // (there is no mocking harness for SharePointClient in this codebase). Throws
+        // SharePointEnumerationException rather than swallowing a bad row, so a caller that marks
+        // its cycle failed on any exception (RunFullCrawlCycleAsync) never advances the checkpoint
+        // or runs stale-point pruning off an incomplete enumeration.
+        public static (List<SpFileInfo> Files, string? NextUrl) ParseDocumentsPage(JsonDocument doc)
+        {
+            var list = new List<SpFileInfo>();
+            var root = doc.RootElement;
+
+            if (!root.TryGetProperty("d", out var d))
+                throw new SharePointEnumerationException("SharePoint document enumeration response did not contain the expected 'd' root property.");
+
+            if (d.TryGetProperty("results", out var results))
+            {
+                foreach (var item in results.EnumerateArray())
+                {
+                    int? itemId = item.TryGetProperty("Id", out var idProp) && idProp.TryGetInt32(out var idVal) ? idVal : null;
+
+                    if (item.TryGetProperty("FSObjType", out var fsoProp) && fsoProp.GetString() == "1")
+                        continue; // folder row: no document to index
+
+                    // A non-folder row is expected to always carry an expanded File object; a
+                    // missing one indicates a malformed/unexpected response, not something safe
+                    // to skip silently (Section 5: "Do not silently swallow document parsing
+                    // errors").
+                    if (!item.TryGetProperty("File", out var fileProp) || fileProp.ValueKind != JsonValueKind.Object)
+                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) is missing the expanded File object required to determine its filename and path.");
+
+                    if (!fileProp.TryGetProperty("Name", out var nameProp) || !fileProp.TryGetProperty("ServerRelativeUrl", out var urlProp))
+                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) File object is missing Name or ServerRelativeUrl.");
+
+                    var name = nameProp.GetString() ?? "";
+                    var path = urlProp.GetString() ?? "";
+
+                    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(path))
+                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) returned an empty filename or path.");
+
+                    string? uniqueId = item.TryGetProperty("GUID", out var guidProp) ? guidProp.GetString() : null;
+                    // Use path as ServerRelativeUrl
+                    list.Add(new SpFileInfo(name, path, path, itemId, uniqueId));
+                }
+            }
+
+            // odata=verbose paging marker: SharePoint returns the next page's absolute URL here
+            // when the result set was truncated by $top/the list-view threshold.
+            string? next = null;
+            if (d.TryGetProperty("__next", out var nextProp))
+            {
+                var n = nextProp.GetString();
+                if (!string.IsNullOrEmpty(n)) next = n;
+            }
+
+            return (list, next);
         }
 
         // Retrieves changes since the given token, following any pagination within this logical

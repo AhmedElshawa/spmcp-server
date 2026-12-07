@@ -934,3 +934,66 @@ Before enabling `IncrementalCrawlEnabled` anywhere beyond a disposable lab:
 *Sections 1–9 above are the original design artifact produced before implementation began. Section
 10 documents what was actually implemented, committed, and tested in this task. No deployment to
 IIS, no live SharePoint or Qdrant connection, no merge, and no push were performed.*
+
+## 11. Fix: document enumeration returning zero files
+
+### 11.1 Root cause
+
+`GetAllDocumentsAsync` (`SharePointService.cs`) requested `FileLeafRef`, `FileRef`, and
+`FSObjType` via `$select`, then read them with `item.GetProperty("FileLeafRef")` /
+`item.GetProperty("FileRef")` inside a **per-item `try { } catch { }`** that discarded every
+exception. On this environment those two fields were not reliably projected by the list view used
+for this query, so every row threw, every row was silently skipped, and the cycle logged
+`📂 Found 0 files in library.` even though the library held 24 documents and the SharePoint REST
+API was independently confirmed (outside this codebase) to return all 24 using:
+
+```
+$select=Id,File/Name,File/ServerRelativeUrl
+$expand=File
+```
+
+### 11.2 Fix
+
+- `GetAllDocumentsAsync`'s `$select`/`$expand` now requests `Id,GUID,FSObjType,File/Name,File/ServerRelativeUrl`
+  with `$expand=File` — the tested, working shape — and reads the filename/path from the nested
+  `File` object instead of `FileLeafRef`/`FileRef`.
+- The silent per-item `catch { }` was removed. The parsing core was pulled out into a new pure,
+  static, unit-testable method, `SharePointService.ParseDocumentsPage(JsonDocument)`, which now
+  **throws `SharePointEnumerationException`** (new file, `SharePointEnumerationException.cs`) for
+  any row it cannot safely interpret:
+  - the response has no `d` root property at all,
+  - a non-folder row (`FSObjType != "1"`) has no expanded `File` object,
+  - the `File` object is missing `Name` or `ServerRelativeUrl`,
+  - `Name` or `ServerRelativeUrl` is present but empty.
+- Folder rows (`FSObjType == "1"`) are still skipped, not treated as errors.
+- `__next` pagination following is unchanged and still honored.
+- This exception propagates out of `GetAllDocumentsAsync` into `RunFullCrawlCycleAsync`'s existing
+  outer `try/catch` (unchanged by this fix), which already sets `cycleFailed = true` and returns
+  before `DeleteStalePointsAsync` (stale-point pruning) or `_checkpointStore.Save(...)` (checkpoint
+  advancement) are reached. In other words, an incomplete/malformed enumeration now **fails the
+  cycle loudly** instead of silently indexing nothing and (if `IncrementalCrawlEnabled`) persisting
+  a checkpoint against an empty index.
+
+### 11.3 Test coverage added
+
+`tests/SPMCP.Tests/SharePointDocumentEnumerationTests.cs` exercises
+`SharePointService.ParseDocumentsPage` directly against synthetic verbose-JSON responses:
+nested `File` metadata parsing, a representative 24-document page, folder-row skipping, a
+non-folder row missing `File` (throws), a `File` object missing `Name`/`ServerRelativeUrl`
+(throws), an empty `Name`/`ServerRelativeUrl` (throws), a missing `d` root (throws), `__next`
+pagination extraction, Arabic filename preservation, and a valid empty page with no `results`
+array (does not throw). As with the rest of this codebase, there is no mocking harness for
+`SharePointService`/`SharePointClient`'s HTTP calls, so the propagation of this exception into
+`RunFullCrawlCycleAsync`'s cycle-failure handling (preventing stale-point pruning and checkpoint
+advancement) is verified by code inspection of that unchanged try/catch, not by an end-to-end
+automated test.
+
+### 11.4 Unverified assumption
+
+`Id`, `GUID`, and `FSObjType` were not independently re-tested live alongside the new
+`File/Name`/`File/ServerRelativeUrl` selection in this task — only the `File/Name` +
+`File/ServerRelativeUrl` + `$expand=File` shape was confirmed against the live SharePoint REST
+API. These three fields are standard list fields that were already being requested successfully
+before this fix (the failure was isolated to `FileLeafRef`/`FileRef`), so they are expected to
+continue working, but this combination should be re-verified against the live library during the
+next manual lab validation pass (§10.9).
