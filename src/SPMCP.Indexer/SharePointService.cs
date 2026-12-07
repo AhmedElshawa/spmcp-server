@@ -95,6 +95,58 @@ namespace SPMCP.Indexer
                 || path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase);
         }
 
+        // Canonicalizes a document path into the single, host-free server-relative-URL form used
+        // as the document identity everywhere downstream: GetFileByServerRelativeUrl downloads,
+        // IsUnderSecurePath exclusion, and the checkpoint's itemUrls map.
+        //
+        // This exists because the two sources of document paths in this codebase disagree on
+        // shape: full-crawl File/ServerRelativeUrl values (see ParseDocumentsPage) are already
+        // canonical ("/Shared Documents/x.docx"), while ows_FileRef change-tracking values (see
+        // SharePointChangeXmlParser, stripped of their "id;#" lookup prefix) are returned by
+        // SharePoint WITHOUT a leading slash ("Shared Documents/x.docx") -- live-observed root
+        // cause of GetFileByServerRelativeUrl returning HTTP 400 for every incremental
+        // add/modify/rename. Called at IndexerWorker.ClassifyChange, the one boundary where a raw
+        // change row becomes a document identity, so every downstream consumer (classification's
+        // own previousUrl comparison, IsUnderSecurePath, and the actual download) agrees on the
+        // same canonical value.
+        //
+        // Returns null (reject) rather than guessing for anything that is not a safe, relative,
+        // non-traversing path: an absolute URL/different host, a protocol-relative "//host/..." or
+        // UNC "\\host\..." path, or ".." traversal (checked both literally and
+        // percent-decoded, so an encoded "%2e%2e" attempt is caught the same way). Percent-encoded
+        // sequences and non-ASCII (Arabic/Unicode) characters already present in the input are left
+        // byte-for-byte untouched -- only the leading-slash shape is normalized.
+        public static string? NormalizeServerRelativePath(string? rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath)) return null;
+            var path = rawPath.Trim();
+
+            // A server-relative path must never carry a scheme/host: accepting an absolute URL or
+            // a protocol-relative "//host/..." / UNC "\\host\..." value here would let a crafted
+            // change row redirect the subsequent download to an unexpected server.
+            if (Uri.TryCreate(path, UriKind.Absolute, out _)) return null;
+            if (path.StartsWith("//", StringComparison.Ordinal)) return null;
+            if (path.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+
+            // Defense-in-depth: a real SharePoint path never contains raw control characters.
+            if (path.Any(char.IsControl)) return null;
+
+            // Add the single leading slash the slash-less change-tracking shape is missing (a
+            // path already starting with exactly one slash is left as-is); two or more leading
+            // slashes were already rejected above as protocol-relative.
+            var canonical = "/" + path.TrimStart('/');
+
+            if (ContainsTraversalSegment(canonical)) return null;
+            string decoded;
+            try { decoded = Uri.UnescapeDataString(canonical); } catch { return null; }
+            if (ContainsTraversalSegment(decoded)) return null;
+
+            return canonical;
+        }
+
+        private static bool ContainsTraversalSegment(string path) =>
+            path.Split('/').Any(segment => segment is ".." or ".");
+
         // One row that could not be parsed into a SpFileInfo. Reason is a short diagnostic string
         // only (no document content/paths beyond what is already identifying) so callers can log
         // it directly at Warning per Section 11 ("Do not log document contents...").

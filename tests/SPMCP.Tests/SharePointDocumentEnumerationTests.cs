@@ -338,5 +338,64 @@ public class SharePointDocumentEnumerationTests
             "/sites/secured-archive/Documents/Report.docx",
             "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
     }
+
+    // NormalizeServerRelativePath: the boundary where SharePoint change-row FileRef values (which
+    // arrive without a leading slash) and already-canonical full-crawl ServerRelativeUrl values
+    // converge on one identity used for downloads, IsUnderSecurePath, and checkpoint itemUrls.
+
+    [Fact]
+    public void NormalizeServerRelativePath_MissingLeadingSlash_AddsOne()
+    {
+        Assert.Equal("/Shared Documents/Test Document for crawl.docx",
+            SpSvc.NormalizeServerRelativePath("Shared Documents/Test Document for crawl.docx"));
+    }
+
+    [Fact]
+    public void NormalizeServerRelativePath_AlreadyHasLeadingSlash_IsUnchanged()
+    {
+        Assert.Equal("/Shared Documents/Test Document for crawl.docx",
+            SpSvc.NormalizeServerRelativePath("/Shared Documents/Test Document for crawl.docx"));
+    }
+
+    [Fact]
+    public void NormalizeServerRelativePath_EncodedSpaces_PreservedVerbatim()
+    {
+        Assert.Equal("/Shared%20Documents/Test%20Document.docx",
+            SpSvc.NormalizeServerRelativePath("Shared%20Documents/Test%20Document.docx"));
+    }
+
+    [Fact]
+    public void NormalizeServerRelativePath_ArabicFilename_PreservedVerbatim()
+    {
+        Assert.Equal("/Documents/تقرير.pdf", SpSvc.NormalizeServerRelativePath("Documents/تقرير.pdf"));
+    }
+
+    [Fact]
+    public void NormalizeServerRelativePath_UnicodeFilename_PreservedVerbatim()
+    {
+        Assert.Equal("/Documents/報告書_最終版.pdf", SpSvc.NormalizeServerRelativePath("Documents/報告書_最終版.pdf"));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void NormalizeServerRelativePath_NullOrEmpty_ReturnsNull(string? input)
+    {
+        Assert.Null(SpSvc.NormalizeServerRelativePath(input));
+    }
+
+    [Theory]
+    [InlineData("../../etc/passwd")]
+    [InlineData("Documents/../../../etc/passwd")]
+    [InlineData("Documents/%2e%2e/%2e%2e/etc/passwd")]
+    [InlineData("http://evil.example.com/Documents/x.docx")]
+    [InlineData("https://sp.internal/Documents/x.docx")]
+    [InlineData("//evil.example.com/Documents/x.docx")]
+    [InlineData(@"\\evil.example.com\Documents\x.docx")]
+    public void NormalizeServerRelativePath_MalformedTraversalOrUnexpectedHost_ReturnsNull(string input)
+    {
+        Assert.Null(SpSvc.NormalizeServerRelativePath(input));
+    }
 }
 

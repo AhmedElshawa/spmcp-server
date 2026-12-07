@@ -131,15 +131,23 @@ public class IndexerWorker : BackgroundService
             case SpChangeType.Rename:
             case SpChangeType.Move:
             case SpChangeType.Unknown:
-                if (string.IsNullOrEmpty(row.FileRef))
-                    // A changed-item event with no row data (and not a Delete) -- cannot safely
-                    // act without knowing the current URL; skip rather than guess.
+                // Canonicalize here, at the boundary where a raw change row becomes a document
+                // identity: ows_FileRef arrives without a leading slash ("Documents/x.docx"),
+                // unlike the already-canonical previousUrl recorded from a prior full crawl or
+                // successful incremental apply ("/Documents/x.docx"). Comparing the raw value
+                // against previousUrl both broke GetFileByServerRelativeUrl downloads (HTTP 400)
+                // and spuriously classified every unchanged document as a rename (the
+                // OrdinalIgnoreCase comparison never matched the differently-shaped previousUrl).
+                var newUrl = SharePointService.NormalizeServerRelativePath(row.FileRef);
+                if (newUrl == null)
+                    // No row data, or a malformed/traversal/host-bearing path that cannot safely
+                    // be trusted as a document identity -- skip rather than guess or act on it.
                     return new ClassifiedChange(ChangeAction.Skip, row.ItemId, previousUrl, null, row.FileLeafRef);
 
-                if (previousUrl != null && !string.Equals(previousUrl, row.FileRef, StringComparison.OrdinalIgnoreCase))
-                    return new ClassifiedChange(ChangeAction.RenameThenIndex, row.ItemId, previousUrl, row.FileRef, row.FileLeafRef);
+                if (previousUrl != null && !string.Equals(previousUrl, newUrl, StringComparison.OrdinalIgnoreCase))
+                    return new ClassifiedChange(ChangeAction.RenameThenIndex, row.ItemId, previousUrl, newUrl, row.FileLeafRef);
 
-                return new ClassifiedChange(ChangeAction.Index, row.ItemId, previousUrl, row.FileRef, row.FileLeafRef);
+                return new ClassifiedChange(ChangeAction.Index, row.ItemId, previousUrl, newUrl, row.FileLeafRef);
 
             default:
                 return new ClassifiedChange(ChangeAction.Skip, row.ItemId, previousUrl, null, null);
