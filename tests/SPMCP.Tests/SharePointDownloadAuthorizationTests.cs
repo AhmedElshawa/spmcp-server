@@ -117,6 +117,78 @@ public class SharePointLocationGuardTests
         Assert.False(ok);
         Assert.Null(path);
     }
+
+    [Fact]
+    public void DoubleEncodedPath_FailsClosed()
+    {
+        // "%2520" is "%20" (an encoded space) encoded a second time. A single decode pass yields
+        // the literal, still-encoded text "%20Documents" rather than a real space -- residual
+        // "%XX" after one unescape is rejected outright instead of being decoded again.
+        var ok = SharePointLocationGuard.TryResolveMaskedPath("/Shared%2520Documents/Report.docx", Masked, Secure, out var path);
+
+        Assert.False(ok);
+        Assert.Null(path);
+    }
+
+    [Fact]
+    public void DoubleEncodedDotSegmentTraversal_FailsClosed()
+    {
+        // "%252e%252e" is ".." encoded twice. One decode pass yields the literal text "%2e%2e" --
+        // not yet "..", so the raw/decoded ".." checks alone would miss it. Only decoding a SECOND
+        // time (which this fix refuses to do) would turn it into an actual traversal segment that
+        // could escape the masked site's confinement. The residual-percent-encoding check must
+        // catch this before any second decode ever happens.
+        var ok = SharePointLocationGuard.TryResolveMaskedPath("/Shared Documents/%252e%252e/sites/secured/Project Omega.docx", Masked, Secure, out var path);
+
+        Assert.False(ok);
+        Assert.Null(path);
+    }
+
+    [Fact]
+    public void DoubleEncodedReservedCharacter_FailsClosed()
+    {
+        // "%252B" is "+" ('%2B') encoded a second time. .NET's Uri parser only auto-decodes
+        // percent-encoded *unreserved* characters (letters/digits/-/./_/~) during parsing, so a
+        // reserved character like '+' stays encoded through that stage; one explicit decode pass
+        // then yields the still-encoded literal text "%2B" -- residual percent-encoding -> reject.
+        var ok = SharePointLocationGuard.TryResolveMaskedPath("/Shared Documents/File%252BB.docx", Masked, Secure, out var path);
+
+        Assert.False(ok);
+        Assert.Null(path);
+    }
+
+    [Fact]
+    public void EncodedSeparator_DecodesConsistentlyInOnePass()
+    {
+        // "%2F" is an encoded "/". A single decode pass turns it into a real separator
+        // deterministically -- the same value is used for both the permission check and the
+        // eventual download request, so this does not create a divergence, even though it changes
+        // the apparent segment structure of the raw input.
+        var ok = SharePointLocationGuard.TryResolveMaskedPath("/Shared Documents%2FReport.docx", Masked, Secure, out var path);
+
+        Assert.True(ok);
+        Assert.Equal("/Shared Documents/Report.docx", path);
+    }
+
+    [Fact]
+    public void UnicodeFilename_Resolves()
+    {
+        var ok = SharePointLocationGuard.TryResolveMaskedPath("/Shared Documents/Café Résumé.docx", Masked, Secure, out var path);
+
+        Assert.True(ok);
+        Assert.Equal("/Shared Documents/Café Résumé.docx", path);
+    }
+
+    [Fact]
+    public void EncodedAndDecodedEquivalentPaths_ResolveToSameIdentity()
+    {
+        var okEncoded = SharePointLocationGuard.TryResolveMaskedPath("/Shared%20Documents/Report.docx", Masked, Secure, out var pathEncoded);
+        var okDecoded = SharePointLocationGuard.TryResolveMaskedPath("/Shared Documents/Report.docx", Masked, Secure, out var pathDecoded);
+
+        Assert.True(okEncoded);
+        Assert.True(okDecoded);
+        Assert.Equal(pathDecoded, pathEncoded);
+    }
 }
 
 public class SharePointDownloadAuthorizationTests
@@ -355,6 +427,88 @@ public class SharePointDownloadAuthorizationTests
             maskedSite: "http://masked.example", secureSite: "http://masked.example/sites/secured");
 
         object result = await tools.DownloadAsync("http://masked.example/sites/secured/Project Omega.docx", default(CancellationToken));
+
+        Assert.False(GetOk(result));
+        Assert.Equal("Access denied.", GetString(result, "error"));
+        Assert.Null(handler.LastRequestedUri);
+    }
+
+    [Theory]
+    [InlineData("Report.pdf")]
+    [InlineData("Report.xlsx")]
+    [InlineData("Report.pptx")]
+    [InlineData("Report.docx")]
+    public async Task ExplicitSupportedExtension_IsNotMisSuffixed(string fileName)
+    {
+        // Regression for the ".docx" mis-suffixing bug: previously ANY path not literally ending
+        // in ".docx" got ".docx" appended, turning "Report.pdf" into "Report.pdf.docx". The
+        // extension-aware fix must leave an already-supported extension untouched.
+        var (tools, handler) = MakeTools(req =>
+            req.RequestUri!.ToString().Contains("GetUserEffectivePermissions")
+                ? JsonOk("1")
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) },
+            Shawa, "i:0#.w|CONTOSO\\shawa");
+
+        object result = await tools.DownloadAsync(fileName, default(CancellationToken));
+
+        Assert.True(GetOk(result));
+        Assert.Equal(fileName, GetString(result, "file_name"));
+        Assert.Contains(Uri.EscapeDataString(fileName) + "')", handler.LastRequestedUri ?? "");
+    }
+
+    [Fact]
+    public async Task BareFilenameWithNoExtension_StillDefaultsToDocx()
+    {
+        // The original convenience behavior (a filename with no extension at all defaults to
+        // ".docx") must be preserved -- only genuinely ambiguous "no extension" input gets the
+        // default appended, not every non-".docx" path.
+        var (tools, _) = MakeTools(req =>
+            req.RequestUri!.ToString().Contains("GetUserEffectivePermissions") ? JsonOk("1") : DocxFileOk("body"),
+            Shawa, "i:0#.w|CONTOSO\\shawa");
+
+        object result = await tools.DownloadAsync("PolicyDoc", default(CancellationToken));
+
+        Assert.True(GetOk(result));
+        Assert.Equal("PolicyDoc.docx", GetString(result, "file_name"));
+    }
+
+    [Fact]
+    public async Task PermissionCheckAndDownload_UseTheExactSameCanonicalPath()
+    {
+        // The core canonicalization guarantee: the path segment-escaped into the download request
+        // must decode back to exactly the path that was permission-checked -- no second, divergent
+        // decode pass. Encoded spaces + an Arabic filename exercise non-trivial escaping.
+        string? permissionCheckedPath = null;
+        string? downloadRequestedPath = null;
+        var (tools, _) = MakeTools(req =>
+        {
+            var uri = req.RequestUri!.ToString();
+            if (uri.Contains("GetUserEffectivePermissions"))
+            {
+                // BuildUserEffectivePermissionsUrl embeds the literal (not re-escaped) canonical
+                // path directly between the quotes; HttpClient percent-encodes it for transport,
+                // so decode it back for comparison against the download request below.
+                permissionCheckedPath = Uri.UnescapeDataString(
+                    System.Text.RegularExpressions.Regex.Match(uri, @"GetFileByServerRelativeUrl\('(.+?)'\)/ListItemAllFields").Groups[1].Value);
+                return JsonOk("1");
+            }
+            downloadRequestedPath = Uri.UnescapeDataString(
+                System.Text.RegularExpressions.Regex.Match(uri, @"GetFileByServerRelativeUrl\('(.+?)'\)/\$value").Groups[1].Value);
+            return DocxFileOk("body");
+        }, Shawa, "i:0#.w|CONTOSO\\shawa");
+
+        object result = await tools.DownloadAsync("/Shared%20Documents/تقرير مالي.docx", default(CancellationToken));
+
+        Assert.True(GetOk(result));
+        Assert.Equal(permissionCheckedPath, downloadRequestedPath);
+    }
+
+    [Fact]
+    public async Task DoubleEncodedTraversalPath_FailsClosedBeforeAnySharePointCall()
+    {
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, "i:0#.w|CONTOSO\\shawa");
+
+        object result = await tools.DownloadAsync("/Shared Documents/%252e%252e/sites/secured/Project Omega.docx", default(CancellationToken));
 
         Assert.False(GetOk(result));
         Assert.Equal("Access denied.", GetString(result, "error"));

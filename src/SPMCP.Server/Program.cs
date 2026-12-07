@@ -528,8 +528,19 @@ public static class DocumentIdentityResolver
         if (string.IsNullOrWhiteSpace(decoded)) return null;
         if (decoded.Contains("..")) return null; // suspicious/ambiguous traversal -> fail closed
 
+        // Reject double (or triple, ...) percent-encoding rather than repeatedly decoding it away.
+        // A single legitimate encode/decode round-trip never leaves a residual "%XX" escape behind
+        // (Arabic/Unicode bytes, encoded spaces, etc. are all fully resolved by the one UnescapeDataString
+        // pass above). A path that still matches "%XX" after that single pass is therefore either
+        // double-encoded or contains a coincidental "%" + 2 hex digits -- both are ambiguous, and a
+        // double-encoded ".." (e.g. "%252e%252e") would otherwise decode to ".." only on a *second*
+        // pass, after this traversal check has already run. Fail closed instead of decoding again.
+        if (ResidualPercentEncodingPattern.IsMatch(decoded)) return null;
+
         return decoded.TrimEnd('/');
     }
+
+    private static readonly Regex ResidualPercentEncodingPattern = new(@"%[0-9A-Fa-f]{2}", RegexOptions.Compiled);
 
     private static bool ContainsDotDotSegment(string input) =>
         input.Split('/', '\\').Any(segment => segment == ".." || segment.Equals("%2e%2e", StringComparison.OrdinalIgnoreCase));
@@ -1052,6 +1063,15 @@ public sealed class SharePointTools
     public SharePointTools(RetrievalService ret, SharePointService sp, SecureLinkService link, IOptions<SharePointOptions> opt, IOptions<SpmcpServerOptions> spmcp, ILogger<SharePointTools> log, ICallerContextProvider caller, ILoginNameMapper loginMapper)
     { _retrieval = ret; _sp = sp; _secureLink = link; _opt = opt; _spmcp = spmcp; _log = log; _caller = caller; _loginMapper = loginMapper; }
 
+    // Used by sp_download's bare-filename convenience logic: a path's final segment carries any
+    // extension at all (not specifically one of the supported ones) -- an unambiguous signal that
+    // the caller already specified the exact file they want, so no default extension should be
+    // appended, regardless of which extension it is.
+    internal static bool HasAnyExtension(string path)
+    {
+        var ext = Path.GetExtension(path);
+        return !string.IsNullOrEmpty(ext) && ext.Length > 1;
+    }
 
     // Helper to sanitize and format the URL correctly
     private string GetValidUrl(string path, string siteUrl)
@@ -1292,7 +1312,12 @@ public sealed class SharePointTools
 
             string targetPath = filePath;
             if (!filePath.Contains("/") && !filePath.StartsWith("http", StringComparison.OrdinalIgnoreCase)) targetPath = $"/Shared Documents/{filePath}";
-            if (!targetPath.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) targetPath += ".docx";
+            // Only a genuinely bare filename (no extension at all) is unambiguous enough to default
+            // to .docx. A filename that already ends in a supported extension (.docx/.pdf/.xlsx/.pptx)
+            // must be left untouched -- previously ANY path not already ending in ".docx" got ".docx"
+            // appended, silently corrupting e.g. "Report.pdf" into "Report.pdf.docx". A filename with
+            // some other extension is also left as-is rather than guessed at.
+            if (!HasAnyExtension(targetPath)) targetPath += ".docx";
 
             // Confine to the masked site and explicitly reject anything resolving into the
             // secured-original library: direct downloads must never substitute for the
@@ -1328,7 +1353,11 @@ public sealed class SharePointTools
                 return new { ok = false, error = "Access denied." };
             }
 
-            var text = await _sp.DownloadTextAsync(serverRelativePath, _opt.Value.SiteUrl, ct);
+            // alreadyNormalized: true -- serverRelativePath is the exact canonical identity that
+            // UserCanReadAsync was just checked against; the download must use that same string
+            // verbatim (only segment-escaped for transport), never re-decoded, so the authorized
+            // document and the downloaded document can never diverge.
+            var text = await _sp.DownloadTextAsync(serverRelativePath, _opt.Value.SiteUrl, ct, alreadyNormalized: true);
             _log.LogInformation("[DOWNLOAD OK] oid={Oid}", caller.Oid);
             return new { ok = true, file_name = Path.GetFileName(serverRelativePath), content = text.Length > 20000 ? text[..20000] : text };
         }
@@ -1455,12 +1484,29 @@ public sealed class SharePointClient
         return await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
     }
 
-    public async Task<Stream> GetFileAsync(string fileUrl, string? siteBaseUrl, CancellationToken ct)
+    // alreadyNormalized: when true, fileUrl is the exact, already-decoded canonical server-relative
+    // path produced by DocumentIdentityResolver/SharePointLocationGuard (the same string the caller's
+    // permission check was performed against). In that case the path must NOT be decoded again here --
+    // a second Uri.UnescapeDataString/re-parse pass could turn a residual escape sequence into
+    // different characters (e.g. a traversal segment) than what authorization actually validated,
+    // letting the download target silently diverge from the authorized document identity. The path
+    // is only split and percent-re-escaped per segment for HTTP transport, which does not change its
+    // decoded identity. Defaults to false to preserve existing behavior for callers (retrieval content
+    // fetch, sp_reveal_original) that still pass a not-yet-normalized/absolute URL.
+    public async Task<Stream> GetFileAsync(string fileUrl, string? siteBaseUrl, CancellationToken ct, bool alreadyNormalized = false)
     {
         var apiRoot = !string.IsNullOrEmpty(siteBaseUrl) ? siteBaseUrl.TrimEnd('/') : _http.BaseAddress?.ToString().TrimEnd('/') ?? "";
-        var cleanUrl = Uri.UnescapeDataString(fileUrl);
+
         string serverRelativePath;
-        try { var uri = new Uri(cleanUrl.StartsWith("http") ? cleanUrl : "http://dummy" + cleanUrl); serverRelativePath = uri.LocalPath; } catch { serverRelativePath = cleanUrl; }
+        if (alreadyNormalized)
+        {
+            serverRelativePath = fileUrl;
+        }
+        else
+        {
+            var cleanUrl = Uri.UnescapeDataString(fileUrl);
+            try { var uri = new Uri(cleanUrl.StartsWith("http") ? cleanUrl : "http://dummy" + cleanUrl); serverRelativePath = uri.LocalPath; } catch { serverRelativePath = cleanUrl; }
+        }
         var segments = serverRelativePath.Split(new[] { '/' }, StringSplitOptions.None);
         var safePath = string.Join("/", segments.Select(s => Uri.EscapeDataString(s)));
         var requestUrl = $"{apiRoot}/_api/web/GetFileByServerRelativeUrl('{safePath}')/$value";
@@ -1560,9 +1606,9 @@ public sealed class SharePointService
         }
     }
 
-    public async Task<string> DownloadTextAsync(string url, string? siteUrl, CancellationToken ct)
+    public async Task<string> DownloadTextAsync(string url, string? siteUrl, CancellationToken ct, bool alreadyNormalized = false)
     {
-        await using var s = await _client.GetFileAsync(url, siteUrl, ct);
+        await using var s = await _client.GetFileAsync(url, siteUrl, ct, alreadyNormalized);
         using var ms = new MemoryStream();
         await s.CopyToAsync(ms, ct);
         return FileTextExtractor.ExtractText(url, ms.ToArray());
