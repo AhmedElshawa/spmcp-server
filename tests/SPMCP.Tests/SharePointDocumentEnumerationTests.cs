@@ -303,7 +303,7 @@ public class SharePointDocumentEnumerationTests
     {
         Assert.True(SpSvc.IsUnderSecurePath(
             "/sites/secured/Documents/confidential.docx",
-            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+            "http://sp.contoso.example/sites/secured"));
     }
 
     [Fact]
@@ -311,7 +311,7 @@ public class SharePointDocumentEnumerationTests
     {
         Assert.True(SpSvc.IsUnderSecurePath(
             "/sites/secured/Documents/تقرير.pdf",
-            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+            "http://sp.contoso.example/sites/secured"));
     }
 
     [Fact]
@@ -319,7 +319,7 @@ public class SharePointDocumentEnumerationTests
     {
         Assert.False(SpSvc.IsUnderSecurePath(
             "/Documents/Report.docx",
-            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+            "http://sp.contoso.example/sites/secured"));
     }
 
     [Fact]
@@ -336,7 +336,7 @@ public class SharePointDocumentEnumerationTests
         // it shares a string prefix without a path separator boundary.
         Assert.False(SpSvc.IsUnderSecurePath(
             "/sites/secured-archive/Documents/Report.docx",
-            "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+            "http://sp.contoso.example/sites/secured"));
     }
 
     // NormalizeServerRelativePath: the boundary where SharePoint change-row FileRef values (which

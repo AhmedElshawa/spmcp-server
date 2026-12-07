@@ -277,7 +277,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
     {
         var (svc, handler) = Make(_ => JsonOk("1"));
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\shawa", "http://masked.example/different-library", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\alice", "http://masked.example/different-library", default);
 
         Assert.True(result);
         Assert.StartsWith("http://masked.example/different-library", handler.LastRequestedUri);
@@ -288,7 +288,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
     {
         var (svc, _) = Make(_ => JsonOk("0"));
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\testb", "http://masked.example", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\bob", "http://masked.example", default);
 
         Assert.False(result);
     }
@@ -298,7 +298,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
     {
         var (svc, _) = Make(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError));
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\shawa", "http://masked.example", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\alice", "http://masked.example", default);
 
         Assert.False(result);
     }
@@ -308,7 +308,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
     {
         var (svc, _) = Make(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
 
-        var result = await svc.UserCanReadAsync("/Missing.docx", "i:0#.w|CONTOSO\\shawa", "http://masked.example", default);
+        var result = await svc.UserCanReadAsync("/Missing.docx", "i:0#.w|CONTOSO\\alice", "http://masked.example", default);
 
         Assert.False(result);
     }
@@ -321,7 +321,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
             Content = new StringContent("{\"unexpected\":true}", System.Text.Encoding.UTF8, "application/json")
         });
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\shawa", "http://masked.example", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\alice", "http://masked.example", default);
 
         Assert.False(result);
     }
@@ -334,7 +334,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
         dynamic opt = MakeServerSharePointOptions("http://masked.example", "http://masked.example/sites/secured");
         var svc = new SharePointService(new SharePointClient(http), NullLogger<SharePointService>.Instance, opt);
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\shawa", "http://masked.example", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\alice", "http://masked.example", default);
 
         Assert.False(result);
     }
@@ -346,7 +346,7 @@ public class SharePointServiceUserCanReadAsyncSiteOverloadTests
         // this is a regression guard that the new masked-site overload didn't change it.
         var (svc, handler) = Make(_ => JsonOk("1"));
 
-        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\shawa", default);
+        var result = await svc.UserCanReadAsync("/Project Omega.docx", "i:0#.w|CONTOSO\\alice", default);
 
         Assert.True(result);
         Assert.StartsWith("http://masked.example/sites/secured", handler.LastRequestedUri);

@@ -297,7 +297,7 @@ public class SharePointDownloadAuthorizationTests
         return (tools, handler);
     }
 
-    private static readonly CallerContext Shawa = new("oid-shawa", "shawa@contoso.example", "Shawa");
+    private static readonly CallerContext Alice = new("oid-alice", "alice@contoso.example", "Alice");
 
     // DownloadAsync's return type is an anonymous object, which the C# compiler emits as
     // implicitly internal -- dynamic member access on it fails across the assembly boundary
@@ -316,7 +316,7 @@ public class SharePointDownloadAuthorizationTests
             return req.RequestUri!.ToString().Contains("GetUserEffectivePermissions")
                 ? JsonOk("1")
                 : DocxFileOk("policy body text");
-        }, Shawa, "i:0#.w|CONTOSO\\shawa");
+        }, Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("Policy.docx", default(CancellationToken));
 
@@ -327,7 +327,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task UnauthorizedMaskedDocument_DownloadFails()
     {
-        var (tools, _) = MakeTools(_ => JsonOk("0"), Shawa, "i:0#.w|CONTOSO\\testb");
+        var (tools, _) = MakeTools(_ => JsonOk("0"), Alice, "i:0#.w|CONTOSO\\bob");
 
         object result = await tools.DownloadAsync("Project Omega.docx", default(CancellationToken));
 
@@ -338,7 +338,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task MissingCallerIdentity_FailsClosed()
     {
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), caller: null, spLogin: "i:0#.w|CONTOSO\\shawa");
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), caller: null, spLogin: "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("Policy.docx", default(CancellationToken));
 
@@ -350,7 +350,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task UnmappedUser_FailsClosed()
     {
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, spLogin: null);
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Alice, spLogin: null);
 
         object result = await tools.DownloadAsync("Policy.docx", default(CancellationToken));
 
@@ -362,7 +362,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task SharePointPermissionApiFailure_FailsClosed()
     {
-        var (tools, _) = MakeTools(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError), Shawa, "i:0#.w|CONTOSO\\shawa");
+        var (tools, _) = MakeTools(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError), Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("Policy.docx", default(CancellationToken));
 
@@ -373,7 +373,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task PermissionCheckTimeout_FailsClosed()
     {
-        var (tools, _) = MakeTools(_ => throw new TaskCanceledException("simulated timeout"), Shawa, "i:0#.w|CONTOSO\\shawa");
+        var (tools, _) = MakeTools(_ => throw new TaskCanceledException("simulated timeout"), Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("Policy.docx", default(CancellationToken));
 
@@ -386,7 +386,7 @@ public class SharePointDownloadAuthorizationTests
     {
         var (tools, handler) = MakeTools(req =>
             req.RequestUri!.ToString().Contains("GetUserEffectivePermissions") ? JsonOk("1") : DocxFileOk("تقرير مالي content"),
-            Shawa, "i:0#.w|CONTOSO\\shawa");
+            Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("/Shared%20Documents/تقرير مالي.docx", default(CancellationToken));
 
@@ -396,7 +396,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task PathTraversal_IsRejectedBeforeAnySharePointCall()
     {
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, "i:0#.w|CONTOSO\\shawa");
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("/Shared Documents/../../secured/Report.docx", default(CancellationToken));
 
@@ -408,7 +408,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task CrossSiteAbsoluteUrl_IsRejectedBeforeAnySharePointCall()
     {
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, "i:0#.w|CONTOSO\\shawa");
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("http://attacker.example/Shared Documents/Report.docx", default(CancellationToken));
 
@@ -423,7 +423,7 @@ public class SharePointDownloadAuthorizationTests
         // Even if the caller is fully authorized and the permission API would say "yes", a path
         // under the secured-original site must be rejected before any permission check runs --
         // sp_reveal_original is the only sanctioned route to that content.
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, "i:0#.w|CONTOSO\\shawa",
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Alice, "i:0#.w|CONTOSO\\alice",
             maskedSite: "http://masked.example", secureSite: "http://masked.example/sites/secured");
 
         object result = await tools.DownloadAsync("http://masked.example/sites/secured/Project Omega.docx", default(CancellationToken));
@@ -447,7 +447,7 @@ public class SharePointDownloadAuthorizationTests
             req.RequestUri!.ToString().Contains("GetUserEffectivePermissions")
                 ? JsonOk("1")
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[] { 1, 2, 3 }) },
-            Shawa, "i:0#.w|CONTOSO\\shawa");
+            Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync(fileName, default(CancellationToken));
 
@@ -464,7 +464,7 @@ public class SharePointDownloadAuthorizationTests
         // default appended, not every non-".docx" path.
         var (tools, _) = MakeTools(req =>
             req.RequestUri!.ToString().Contains("GetUserEffectivePermissions") ? JsonOk("1") : DocxFileOk("body"),
-            Shawa, "i:0#.w|CONTOSO\\shawa");
+            Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("PolicyDoc", default(CancellationToken));
 
@@ -495,7 +495,7 @@ public class SharePointDownloadAuthorizationTests
             downloadRequestedPath = Uri.UnescapeDataString(
                 System.Text.RegularExpressions.Regex.Match(uri, @"GetFileByServerRelativeUrl\('(.+?)'\)/\$value").Groups[1].Value);
             return DocxFileOk("body");
-        }, Shawa, "i:0#.w|CONTOSO\\shawa");
+        }, Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("/Shared%20Documents/تقرير مالي.docx", default(CancellationToken));
 
@@ -506,7 +506,7 @@ public class SharePointDownloadAuthorizationTests
     [Fact]
     public async Task DoubleEncodedTraversalPath_FailsClosedBeforeAnySharePointCall()
     {
-        var (tools, handler) = MakeTools(_ => JsonOk("1"), Shawa, "i:0#.w|CONTOSO\\shawa");
+        var (tools, handler) = MakeTools(_ => JsonOk("1"), Alice, "i:0#.w|CONTOSO\\alice");
 
         object result = await tools.DownloadAsync("/Shared Documents/%252e%252e/sites/secured/Project Omega.docx", default(CancellationToken));
 

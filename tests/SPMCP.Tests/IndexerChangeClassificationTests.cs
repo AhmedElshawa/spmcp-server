@@ -161,7 +161,7 @@ public class IndexerChangeClassificationTests
 
         Assert.Equal(IndexerWorker.ChangeAction.Index, result.Action);
         Assert.True(SPMCP.Indexer.SharePointService.IsUnderSecurePath(
-            result.NewUrl, "http://dsp.italynorth.cloudapp.azure.com/sites/secured"));
+            result.NewUrl, "http://sp.contoso.example/sites/secured"));
     }
 
     [Theory]
