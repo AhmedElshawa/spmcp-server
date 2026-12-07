@@ -73,10 +73,14 @@ public class GetListItemChangesSinceTokenRequestTests
         Assert.NotNull(captured);
         Assert.True(captured!.Headers.TryGetValues("Accept", out var acceptValues));
         Assert.Contains(acceptValues!, v => v.Contains("xml"));
-        // MediaTypeHeaderValue.ToString() re-serializes with a space after ';' even though the
-        // exact wire value was parsed from "application/json;odata=verbose"; assert the parsed
-        // media type and parameter instead of a literal re-serialized string.
-        Assert.Equal("application/json", captured.Content!.Headers.ContentType!.MediaType);
+        // HttpClient always serializes a MediaTypeHeaderValue via its own ToString(), which inserts
+        // a space after ';' ("application/json; odata=verbose") regardless of how the literal
+        // string was parsed; this is unavoidable through the public HttpContent API (confirmed: a
+        // TryAddWithoutValidation raw string for the well-known Content-Type header is still
+        // normalized the same way on retrieval/serialization). Assert that reformatted value
+        // directly, plus the semantic odata=verbose parameter, rather than a literal space-free
+        // string no .NET HttpClient can actually send.
+        Assert.Equal("application/json; odata=verbose", Assert.Single(captured.Content!.Headers.GetValues("Content-Type")));
         var odataParam = Assert.Single(captured.Content.Headers.ContentType!.Parameters, p => p.Name == "odata");
         Assert.Equal("verbose", odataParam.Value);
         Assert.True(captured.Headers.TryGetValues("X-RequestDigest", out var digestValues));

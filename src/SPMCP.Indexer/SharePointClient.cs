@@ -47,11 +47,21 @@ namespace SPMCP.Indexer
             var json = BuildChangesSinceTokenRequestBody(changeToken, pagingInfo);
             var digest = await GetFormDigestAsync(ct);
 
+            // Build the content via the (content, encoding) constructor only -- the 3-arg
+            // StringContent(content, encoding, mediaType) overload drops the odata parameter
+            // entirely (it only accepts a bare media type), which is a stronger failure than the
+            // space HttpClient's own MediaTypeHeaderValue.ToString() inserts after ';' when the
+            // ContentType property is assigned below. SharePoint's OData parser was independently
+            // verified to accept that reformatted ("application/json; odata=verbose") value when
+            // sent this way -- the actual defect was the missing odata=verbose parameter, not the
+            // whitespace.
+            var content = new StringContent(json, Encoding.UTF8);
+            content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json;odata=verbose");
+
             var request = new HttpRequestMessage(HttpMethod.Post, $"_api/web/Lists(guid'{listId}')/GetListItemChangesSinceToken")
             {
-                Content = new StringContent(json, Encoding.UTF8)
+                Content = content
             };
-            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json;odata=verbose");
             request.Headers.TryAddWithoutValidation("Accept", "application/xml, text/xml, */*");
             if (!string.IsNullOrEmpty(digest)) request.Headers.Add("X-RequestDigest", digest);
 
