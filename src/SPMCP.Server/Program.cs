@@ -535,6 +535,73 @@ public static class DocumentIdentityResolver
         input.Split('/', '\\').Any(segment => segment == ".." || segment.Equals("%2e%2e", StringComparison.OrdinalIgnoreCase));
 }
 
+// Confines a user-supplied document path (e.g. sp_download's filePath) to the configured masked
+// SharePoint site, and explicitly rejects any path that falls under the secured-original site.
+// GetFileByServerRelativeUrl (see SharePointClient.GetFileAsync) can resolve a server-relative
+// path anywhere on the same SharePoint web application regardless of which site's REST endpoint
+// issues the call, so this confinement must be enforced here in code -- it is not implied by
+// which site URL the caller happens to pass to the download API. Pure/string-only so it is
+// unit-testable without any live SharePoint or HTTP dependency.
+public static class SharePointLocationGuard
+{
+    public static bool TryResolveMaskedPath(string? rawPath, string maskedSiteUrl, string secureSiteUrl, out string? serverRelativePath)
+    {
+        serverRelativePath = null;
+
+        var normalized = DocumentIdentityResolver.Normalize(rawPath);
+        if (normalized == null) return false; // malformed / traversal -- DocumentIdentityResolver already fails closed
+
+        if (!TryGetSite(maskedSiteUrl, out var maskedHost, out var maskedPort, out var maskedPrefix)) return false;
+        if (!TryGetSite(secureSiteUrl, out var secureHost, out var securePort, out var securePrefix)) return false;
+
+        // An absolute input URL must target the masked site's own host/port. A different host
+        // (including the secure site's host, if it differs) or an unrelated external URL is
+        // rejected outright rather than silently resolved against the masked site by host-stripping.
+        if (rawPath != null &&
+            (rawPath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || rawPath.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (!Uri.TryCreate(rawPath, UriKind.Absolute, out var abs)) return false;
+            if (!string.Equals(abs.Host, maskedHost, StringComparison.OrdinalIgnoreCase) || abs.Port != maskedPort)
+                return false;
+        }
+
+        // The resolved path must fall under the masked site's own path prefix (when it has one).
+        if (maskedPrefix.Length > 0 &&
+            !(normalized.Equals(maskedPrefix, StringComparison.OrdinalIgnoreCase) ||
+              normalized.StartsWith(maskedPrefix + "/", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        // Critical boundary: when the masked and secure sites share a host/port, reject any path
+        // on or under the secure site's prefix outright (or, if the secure site has no distinct
+        // prefix at all, treat the whole host as secure and fail closed). sp_download must never
+        // become an alternative route into the secured-original library -- that is sp_reveal_original's
+        // job, which applies its own independent permission check against the secure site.
+        if (string.Equals(maskedHost, secureHost, StringComparison.OrdinalIgnoreCase) && maskedPort == securePort)
+        {
+            var underSecure = securePrefix.Length == 0 ||
+                normalized.Equals(securePrefix, StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith(securePrefix + "/", StringComparison.OrdinalIgnoreCase);
+            if (underSecure) return false;
+        }
+
+        serverRelativePath = normalized;
+        return true;
+    }
+
+    private static bool TryGetSite(string? siteUrl, out string host, out int port, out string pathPrefix)
+    {
+        host = ""; port = -1; pathPrefix = "";
+        if (string.IsNullOrWhiteSpace(siteUrl)) return false;
+        if (!Uri.TryCreate(siteUrl, UriKind.Absolute, out var uri)) return false;
+        host = uri.Host;
+        port = uri.Port;
+        pathPrefix = uri.AbsolutePath.TrimEnd('/');
+        return true;
+    }
+}
+
 // Pure, request-agnostic helpers for grouping retrieval candidates by distinct document and
 // applying a precomputed set of authorization decisions. Kept free of any SharePoint/HTTP
 // dependency so the grouping/filtering logic is independently unit-testable (same convention as
@@ -1207,14 +1274,63 @@ public sealed class SharePointTools
     [Description("Downloads the raw text content of a specific file path from SharePoint. Useful if the AI needs to read a full policy document to answer a complex question.")]
     public async Task<object> DownloadAsync(string filePath, CancellationToken ct)
     {
-        _log.LogInformation($"[TOOL CALL] Download: {filePath}");
+        _log.LogInformation("[TOOL CALL] Download requested.");
         try
         {
+            // Caller identity always comes from the authenticated request context (never the
+            // filePath tool parameter), same convention as sp_retrieve/sp_reveal_original. A
+            // generic "Access denied." is returned for every pre-download failure category below
+            // (unauthenticated, unmapped user, out-of-scope path, permission denied) so the
+            // response never discloses which specific reason caused the denial.
+            CallerContext caller;
+            try { caller = _caller.GetRequired(); }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"[DOWNLOAD DENY] reason=unauthenticated: {ex.Message}");
+                return new { ok = false, error = "Access denied." };
+            }
+
             string targetPath = filePath;
-            if (!filePath.Contains("/") && !filePath.StartsWith("http")) targetPath = $"/Shared Documents/{filePath}";
+            if (!filePath.Contains("/") && !filePath.StartsWith("http", StringComparison.OrdinalIgnoreCase)) targetPath = $"/Shared Documents/{filePath}";
             if (!targetPath.EndsWith(".docx", StringComparison.OrdinalIgnoreCase)) targetPath += ".docx";
-            var text = await _sp.DownloadTextAsync(targetPath, _opt.Value.SiteUrl, ct);
-            return new { ok = true, file_name = Path.GetFileName(targetPath), content = text.Length > 20000 ? text[..20000] : text };
+
+            // Confine to the masked site and explicitly reject anything resolving into the
+            // secured-original library: direct downloads must never substitute for the
+            // sp_reveal_original workflow, which applies its own independent permission check
+            // against the secure site and binds content to a single-use, owner-bound link.
+            if (!SharePointLocationGuard.TryResolveMaskedPath(targetPath, _opt.Value.SiteUrl, _opt.Value.SecureSiteUrl, out var serverRelativePath) || serverRelativePath == null)
+            {
+                _log.LogWarning("[DOWNLOAD DENY] oid={Oid} reason=invalid-or-out-of-scope-path", caller.Oid);
+                return new { ok = false, error = "Access denied." };
+            }
+
+            var spLogin = _loginMapper.MapUpnToLogin(caller.Upn);
+            if (string.IsNullOrEmpty(spLogin))
+            {
+                _log.LogWarning("[DOWNLOAD DENY] oid={Oid} reason=login-mapping-failed", caller.Oid);
+                return new { ok = false, error = "Access denied." };
+            }
+
+            bool canRead;
+            try
+            {
+                canRead = await _sp.UserCanReadAsync(serverRelativePath, spLogin, _opt.Value.SiteUrl, ct);
+            }
+            catch
+            {
+                // Defense in depth: UserCanReadAsync already fails closed internally, but never
+                // let an unexpected exception here propagate into "treated as authorized".
+                canRead = false;
+            }
+            if (!canRead)
+            {
+                _log.LogWarning("[DOWNLOAD DENY] oid={Oid} reason=not-authorized", caller.Oid);
+                return new { ok = false, error = "Access denied." };
+            }
+
+            var text = await _sp.DownloadTextAsync(serverRelativePath, _opt.Value.SiteUrl, ct);
+            _log.LogInformation("[DOWNLOAD OK] oid={Oid}", caller.Oid);
+            return new { ok = true, file_name = Path.GetFileName(serverRelativePath), content = text.Length > 20000 ? text[..20000] : text };
         }
         catch (Exception ex) { _log.LogError($"[DOWNLOAD FAIL] {ex.Message}"); return new { ok = false, error = "File not found." }; }
     }
