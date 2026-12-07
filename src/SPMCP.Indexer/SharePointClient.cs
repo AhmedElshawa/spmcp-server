@@ -2,9 +2,11 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using SPMCP.Indexer.ChangeTracking;
 
 namespace SPMCP.Indexer
@@ -12,7 +14,8 @@ namespace SPMCP.Indexer
     public sealed class SharePointClient
     {
         private readonly HttpClient _http;
-        public SharePointClient(HttpClient http) => _http = http;
+        private readonly ILogger<SharePointClient> _log;
+        public SharePointClient(HttpClient http, ILogger<SharePointClient> log) { _http = http; _log = log; }
 
         public async Task<JsonDocument> GetAsync(string url, CancellationToken ct)
         {
@@ -41,23 +44,14 @@ namespace SPMCP.Indexer
         // SharePointChangeXmlParser so this method stays a thin, classified HTTP call.
         public async Task<string> GetListItemChangesSinceTokenRawAsync(string listId, string? changeToken, string? pagingInfo, CancellationToken ct)
         {
-            var queryOptionsXml = BuildQueryOptionsXml(pagingInfo);
-            var bodyObj = new
-            {
-                query = new
-                {
-                    __metadata = new { type = "SP.ChangeLogItemQuery" },
-                    QueryOptions = queryOptionsXml,
-                    ChangeToken = changeToken
-                }
-            };
-            var json = JsonSerializer.Serialize(bodyObj);
+            var json = BuildChangesSinceTokenRequestBody(changeToken, pagingInfo);
             var digest = await GetFormDigestAsync(ct);
 
             var request = new HttpRequestMessage(HttpMethod.Post, $"_api/web/Lists(guid'{listId}')/GetListItemChangesSinceToken")
             {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
+                Content = new StringContent(json, Encoding.UTF8)
             };
+            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse("application/json;odata=verbose");
             request.Headers.TryAddWithoutValidation("Accept", "application/xml, text/xml, */*");
             if (!string.IsNullOrEmpty(digest)) request.Headers.Add("X-RequestDigest", digest);
 
@@ -77,6 +71,17 @@ namespace SPMCP.Indexer
 
             using (resp)
             {
+                if (!resp.IsSuccessStatusCode)
+                {
+                    // Surface SharePoint's own error text (truncated) so a 400/403/etc. is
+                    // diagnosable from the log instead of only the bare status code.
+                    string body;
+                    try { body = await resp.Content.ReadAsStringAsync(ct); }
+                    catch { body = ""; }
+                    var truncated = body.Length > 500 ? body.Substring(0, 500) : body;
+                    _log.LogWarning("GetListItemChangesSinceToken returned HTTP {StatusCode}: {Body}", (int)resp.StatusCode, truncated);
+                }
+
                 if (resp.StatusCode == HttpStatusCode.Unauthorized)
                     throw new SharePointChangeTrackingException(SpChangeTrackingFailureKind.Authentication, "Authentication failed calling GetListItemChangesSinceToken (401).");
                 if (resp.StatusCode == HttpStatusCode.Forbidden)
@@ -90,6 +95,32 @@ namespace SPMCP.Indexer
 
                 return await resp.Content.ReadAsStringAsync(ct);
             }
+        }
+
+        // Pure body-construction helper, extracted so the exact serialized JSON sent to SharePoint
+        // can be asserted in tests without a live HTTP call. The non-paging shape
+        // (QueryOptions:"TRUE", a literal string rather than XML, plus an explicit empty "Query")
+        // is the exact structure independently verified against this environment's live SharePoint
+        // REST API to return HTTP 200; the previous body omitted "Query" entirely and always wrapped
+        // QueryOptions in XML even with nothing to page through, which this environment rejected
+        // with HTTP 400. When a continuation (pagingInfo) is present, QueryOptions still carries the
+        // <Paging ListItemCollectionPositionNext=".."/> XML this API documents for continuing a
+        // change query -- that path was not independently live-validated; see
+        // docs/INCREMENTAL_CRAWL_DESIGN.md "Known limitations".
+        public static string BuildChangesSinceTokenRequestBody(string? changeToken, string? pagingInfo = null)
+        {
+            object queryOptions = string.IsNullOrEmpty(pagingInfo) ? "TRUE" : BuildQueryOptionsXml(pagingInfo);
+            var bodyObj = new
+            {
+                query = new
+                {
+                    __metadata = new { type = "SP.ChangeLogItemQuery" },
+                    ChangeToken = changeToken,
+                    Query = "",
+                    QueryOptions = queryOptions
+                }
+            };
+            return JsonSerializer.Serialize(bodyObj);
         }
 
         // NOTE: multi-page continuation via Paging/ListItemCollectionPositionNext was NOT

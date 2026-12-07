@@ -29,10 +29,11 @@ namespace SPMCP.Indexer
         // guard in IndexerWorker (which only validates the configured crawl root itself, not each
         // enumerated item). This is the backstop if a library somehow surfaces rows whose path
         // reaches into the secured site.
-        public async Task<(List<SpFileInfo> Files, int ExcludedSecureCount)> GetAllDocumentsAsync(string libraryTitle, CancellationToken ct, string? secureSiteUrl = null)
+        public async Task<(List<SpFileInfo> Files, int ExcludedSecureCount, int ParseFailedCount)> GetAllDocumentsAsync(string libraryTitle, CancellationToken ct, string? secureSiteUrl = null)
         {
             var list = new List<SpFileInfo>();
             var excludedSecure = 0;
+            var parseFailed = 0;
             // FileLeafRef/FileRef are not reliably projected on this environment's default view
             // (confirmed cause of "Found 0 files": every row threw when read and the per-item
             // catch below silently swallowed it). File/Name and File/ServerRelativeUrl (via
@@ -47,7 +48,13 @@ namespace SPMCP.Indexer
             while (!string.IsNullOrEmpty(url))
             {
                 var doc = await _client.GetAsync(url, ct);
-                var (pageFiles, nextUrl) = ParseDocumentsPage(doc);
+                var (pageFiles, nextUrl, parseFailures) = ParseDocumentsPage(doc);
+                foreach (var failure in parseFailures)
+                {
+                    parseFailed++;
+                    // Item Id only -- never log document content or other row data here.
+                    _log.LogWarning("Could not parse SharePoint item row (Id={ItemId}): {Reason}", failure.ItemId?.ToString() ?? "unknown", failure.Reason);
+                }
                 foreach (var file in pageFiles)
                 {
                     if (IsUnderSecurePath(file.ServerRelativeUrl, secureSiteUrl))
@@ -60,7 +67,7 @@ namespace SPMCP.Indexer
                 }
                 url = nextUrl;
             }
-            return (list, excludedSecure);
+            return (list, excludedSecure, parseFailed);
         }
 
         // Pure predicate: does serverRelativeUrl fall under the secured site identified by
@@ -88,15 +95,33 @@ namespace SPMCP.Indexer
                 || path.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase);
         }
 
+        // One row that could not be parsed into a SpFileInfo. Reason is a short diagnostic string
+        // only (no document content/paths beyond what is already identifying) so callers can log
+        // it directly at Warning per Section 11 ("Do not log document contents...").
+        public sealed record DocumentParseFailure(int? ItemId, string Reason);
+
         // Pure JSON-parsing core of GetAllDocumentsAsync, pulled out so it can be exercised
         // directly against recorded/synthetic SharePoint responses without a live HTTP call
-        // (there is no mocking harness for SharePointClient in this codebase). Throws
-        // SharePointEnumerationException rather than swallowing a bad row, so a caller that marks
-        // its cycle failed on any exception (RunFullCrawlCycleAsync) never advances the checkpoint
-        // or runs stale-point pruning off an incomplete enumeration.
-        public static (List<SpFileInfo> Files, string? NextUrl) ParseDocumentsPage(JsonDocument doc)
+        // (there is no mocking harness for SharePointClient in this codebase).
+        //
+        // A live response from this environment returns Id and FSObjType as JSON Numbers (not
+        // Strings) on at least some pages, which made the previous unconditional GetString() calls
+        // throw InvalidOperationException ("... requires String but target is Number") and abort
+        // enumeration entirely. Every numeric-capable property is now read via a ValueKind check
+        // first. A row that still cannot be parsed (e.g. missing/malformed File object) no longer
+        // throws and aborts the whole page -- it is recorded in ParseFailures and skipped, so one
+        // bad row does not hide the other 23 real documents. The caller (GetAllDocumentsAsync /
+        // RunFullCrawlCycleAsync) still fails the cycle closed -- no checkpoint save, no
+        // stale-point pruning -- whenever ParseFailures is non-empty, so this remains equivalent
+        // to the previous throw-based safeguard (Section 5 "Do not silently swallow document
+        // parsing errors") without being all-or-nothing for the entire page.
+        //
+        // A missing/malformed 'd' root is still a response-level failure (not a single bad row)
+        // and continues to throw SharePointEnumerationException.
+        public static (List<SpFileInfo> Files, string? NextUrl, List<DocumentParseFailure> ParseFailures) ParseDocumentsPage(JsonDocument doc)
         {
             var list = new List<SpFileInfo>();
+            var failures = new List<DocumentParseFailure>();
             var root = doc.RootElement;
 
             if (!root.TryGetProperty("d", out var d))
@@ -106,28 +131,58 @@ namespace SPMCP.Indexer
             {
                 foreach (var item in results.EnumerateArray())
                 {
-                    int? itemId = item.TryGetProperty("Id", out var idProp) && idProp.TryGetInt32(out var idVal) ? idVal : null;
+                    int? itemId = null;
+                    if (item.TryGetProperty("Id", out var idProp) && idProp.ValueKind == JsonValueKind.Number)
+                    {
+                        if (idProp.TryGetInt32(out var idVal)) itemId = idVal;
+                        else if (idProp.TryGetInt64(out var idVal64) && idVal64 >= int.MinValue && idVal64 <= int.MaxValue) itemId = (int)idVal64;
+                    }
+                    else if (item.TryGetProperty("Id", out idProp) && idProp.ValueKind == JsonValueKind.String
+                             && int.TryParse(idProp.GetString(), out var idValStr))
+                    {
+                        itemId = idValStr;
+                    }
 
-                    if (item.TryGetProperty("FSObjType", out var fsoProp) && fsoProp.GetString() == "1")
-                        continue; // folder row: no document to index
+                    // FSObjType has been observed as both JSON Number 1 and String "1" depending on
+                    // the response; treat either as a folder row to skip.
+                    bool isFolder = false;
+                    if (item.TryGetProperty("FSObjType", out var fsoProp))
+                    {
+                        if (fsoProp.ValueKind == JsonValueKind.Number && fsoProp.TryGetInt32(out var fsoNum))
+                            isFolder = fsoNum == 1;
+                        else if (fsoProp.ValueKind == JsonValueKind.String)
+                            isFolder = fsoProp.GetString() == "1";
+                    }
+                    if (isFolder) continue;
 
                     // A non-folder row is expected to always carry an expanded File object; a
                     // missing one indicates a malformed/unexpected response, not something safe
-                    // to skip silently (Section 5: "Do not silently swallow document parsing
-                    // errors").
+                    // to skip silently.
                     if (!item.TryGetProperty("File", out var fileProp) || fileProp.ValueKind != JsonValueKind.Object)
-                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) is missing the expanded File object required to determine its filename and path.");
+                    {
+                        failures.Add(new DocumentParseFailure(itemId, "missing expanded File object"));
+                        continue;
+                    }
 
-                    if (!fileProp.TryGetProperty("Name", out var nameProp) || !fileProp.TryGetProperty("ServerRelativeUrl", out var urlProp))
-                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) File object is missing Name or ServerRelativeUrl.");
+                    if (!fileProp.TryGetProperty("Name", out var nameProp) || nameProp.ValueKind != JsonValueKind.String
+                        || !fileProp.TryGetProperty("ServerRelativeUrl", out var urlProp) || urlProp.ValueKind != JsonValueKind.String)
+                    {
+                        failures.Add(new DocumentParseFailure(itemId, "File object missing Name or ServerRelativeUrl string"));
+                        continue;
+                    }
 
                     var name = nameProp.GetString() ?? "";
                     var path = urlProp.GetString() ?? "";
 
                     if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(path))
-                        throw new SharePointEnumerationException($"SharePoint item (Id={itemId?.ToString() ?? "unknown"}) returned an empty filename or path.");
+                    {
+                        failures.Add(new DocumentParseFailure(itemId, "empty filename or path"));
+                        continue;
+                    }
 
-                    string? uniqueId = item.TryGetProperty("GUID", out var guidProp) ? guidProp.GetString() : null;
+                    string? uniqueId = item.TryGetProperty("GUID", out var guidProp) && guidProp.ValueKind == JsonValueKind.String
+                        ? guidProp.GetString()
+                        : null;
                     // Use path as ServerRelativeUrl
                     list.Add(new SpFileInfo(name, path, path, itemId, uniqueId));
                 }
@@ -142,7 +197,7 @@ namespace SPMCP.Indexer
                 if (!string.IsNullOrEmpty(n)) next = n;
             }
 
-            return (list, next);
+            return (list, next, failures);
         }
 
         // Retrieves changes since the given token, following any pagination within this logical

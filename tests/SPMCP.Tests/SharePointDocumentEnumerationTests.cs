@@ -33,7 +33,7 @@ public class SharePointDocumentEnumerationTests
         }
         """;
 
-        var (files, next) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (files, next, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         var file = Assert.Single(files);
         Assert.Equal("Report.docx", file.Title);
@@ -56,7 +56,7 @@ public class SharePointDocumentEnumerationTests
             """));
         var json = $$"""{ "d": { "results": [{{items}}] } }""";
 
-        var (files, _) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (files, _, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         Assert.Equal(24, files.Count);
         Assert.All(files, f => Assert.False(string.IsNullOrEmpty(f.ServerRelativeUrl)));
@@ -80,44 +80,57 @@ public class SharePointDocumentEnumerationTests
         }
         """;
 
-        var (files, _) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (files, _, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         var file = Assert.Single(files);
         Assert.Equal("Doc.pdf", file.Title);
     }
 
-    // A non-folder row with no expanded File object must raise, not be skipped -- it previously
-    // was swallowed by a blanket per-item try/catch, which is how "Found 0 files" happened despite
-    // 24 live documents.
+    // A non-folder row with no expanded File object no longer throws and aborts the whole page --
+    // it is recorded as a parse failure and skipped, so other valid rows on the same page are
+    // still returned. The caller (GetAllDocumentsAsync/RunFullCrawlCycleAsync) still fails the
+    // cycle closed whenever any parse failure is reported.
     [Fact]
-    public void ParseDocumentsPage_NonFolderRowMissingFile_Throws()
+    public void ParseDocumentsPage_NonFolderRowMissingFile_RecordsParseFailureAndIsSkipped()
     {
         var json = """
         { "d": { "results": [ { "Id": 7, "FSObjType": "0" } ] } }
         """;
 
-        var ex = Assert.Throws<SharePointEnumerationException>(() => SpSvc.ParseDocumentsPage(Parse(json)));
-        Assert.Contains("7", ex.Message);
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(files);
+        var failure = Assert.Single(failures);
+        Assert.Equal(7, failure.ItemId);
+        Assert.Contains("File", failure.Reason);
     }
 
     [Fact]
-    public void ParseDocumentsPage_FileMissingNameOrServerRelativeUrl_Throws()
+    public void ParseDocumentsPage_FileMissingNameOrServerRelativeUrl_RecordsParseFailureAndIsSkipped()
     {
         var json = """
         { "d": { "results": [ { "Id": 9, "FSObjType": "0", "File": { "Name": "Doc.pdf" } } ] } }
         """;
 
-        Assert.Throws<SharePointEnumerationException>(() => SpSvc.ParseDocumentsPage(Parse(json)));
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(files);
+        var failure = Assert.Single(failures);
+        Assert.Equal(9, failure.ItemId);
     }
 
     [Fact]
-    public void ParseDocumentsPage_FileWithEmptyNameAndPath_Throws()
+    public void ParseDocumentsPage_FileWithEmptyNameAndPath_RecordsParseFailureAndIsSkipped()
     {
         var json = """
         { "d": { "results": [ { "Id": 10, "FSObjType": "0", "File": { "Name": "", "ServerRelativeUrl": "" } } ] } }
         """;
 
-        Assert.Throws<SharePointEnumerationException>(() => SpSvc.ParseDocumentsPage(Parse(json)));
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(files);
+        var failure = Assert.Single(failures);
+        Assert.Equal(10, failure.ItemId);
     }
 
     [Fact]
@@ -146,7 +159,7 @@ public class SharePointDocumentEnumerationTests
         }
         """;
 
-        var (_, next) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (_, next, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         Assert.Equal("https://sp.internal/_api/web/lists/getbytitle('Documents')/items?$skiptoken=Paged%3dTRUE%26p_ID%3d1", next);
     }
@@ -168,7 +181,7 @@ public class SharePointDocumentEnumerationTests
         }
         """;
 
-        var (files, _) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (files, _, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         var file = Assert.Single(files);
         Assert.Equal("تقرير.pdf", file.Title);
@@ -182,10 +195,101 @@ public class SharePointDocumentEnumerationTests
         // a valid empty page, distinct from a malformed response (missing "d").
         var json = """{ "d": {} }""";
 
-        var (files, next) = SpSvc.ParseDocumentsPage(Parse(json));
+        var (files, next, _) = SpSvc.ParseDocumentsPage(Parse(json));
 
         Assert.Empty(files);
         Assert.Null(next);
+    }
+
+    // Defect: a live response returned Id and FSObjType as JSON Numbers rather than Strings on at
+    // least some pages, and the previous unconditional GetString() calls threw
+    // InvalidOperationException ("... requires String but target is Number"), aborting enumeration
+    // entirely. Numeric Id/FSObjType must parse without throwing.
+    [Fact]
+    public void ParseDocumentsPage_NumericIdAndFSObjType_ParsesWithoutThrowing()
+    {
+        var json = """
+        {
+          "d": {
+            "results": [
+              {
+                "Id": 42,
+                "GUID": "{22222222-2222-2222-2222-222222222222}",
+                "FSObjType": 0,
+                "File": { "Name": "Numeric.docx", "ServerRelativeUrl": "/sites/team/Documents/Numeric.docx" }
+              }
+            ]
+          }
+        }
+        """;
+
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(failures);
+        var file = Assert.Single(files);
+        Assert.Equal(42, file.ItemId);
+        Assert.Equal("{22222222-2222-2222-2222-222222222222}", file.UniqueId);
+        Assert.Equal("Numeric.docx", file.Title);
+    }
+
+    [Fact]
+    public void ParseDocumentsPage_NumericFolderMarker_SkipsFolderRow()
+    {
+        // FSObjType as a JSON Number 1 (folder) rather than the String "1" seen elsewhere.
+        var json = """
+        {
+          "d": {
+            "results": [
+              { "Id": 1, "FSObjType": 1 },
+              {
+                "Id": 2,
+                "FSObjType": 0,
+                "File": { "Name": "Doc.pdf", "ServerRelativeUrl": "/sites/team/Documents/Doc.pdf" }
+              }
+            ]
+          }
+        }
+        """;
+
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(failures);
+        var file = Assert.Single(files);
+        Assert.Equal("Doc.pdf", file.Title);
+    }
+
+    [Fact]
+    public void ParseDocumentsPage_MixedNumericAndStringIdAcrossRows_EnumeratesAllAndParsesNeitherAsFailure()
+    {
+        // Representative page combining a JSON-number Id/FSObjType row with a JSON-string one, as
+        // seen on different pages from the same live library.
+        var json = """
+        {
+          "d": {
+            "results": [
+              {
+                "Id": 1,
+                "GUID": "{11111111-1111-1111-1111-111111111111}",
+                "FSObjType": 0,
+                "File": { "Name": "One.pdf", "ServerRelativeUrl": "/sites/team/Documents/One.pdf" }
+              },
+              {
+                "Id": "2",
+                "GUID": "{22222222-2222-2222-2222-222222222222}",
+                "FSObjType": "0",
+                "File": { "Name": "Two.pdf", "ServerRelativeUrl": "/sites/team/Documents/Two.pdf" }
+              }
+            ]
+          }
+        }
+        """;
+
+        var (files, _, failures) = SpSvc.ParseDocumentsPage(Parse(json));
+
+        Assert.Empty(failures);
+        Assert.Equal(2, files.Count);
+        Assert.Equal(1, files[0].ItemId);
+        Assert.Equal(2, files[1].ItemId);
     }
 
     // IsUnderSecurePath: per-document safeguard used by GetAllDocumentsAsync and

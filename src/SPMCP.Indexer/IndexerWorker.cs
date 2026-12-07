@@ -276,8 +276,16 @@ public class IndexerWorker : BackgroundService
         {
             _log.LogInformation("crawl_mode=Full run_id={RunId}", runId);
 
-            var (files, excludedCount) = await _sp.GetAllDocumentsAsync(_libraryName, ct, _opt.SecureSiteUrl);
+            var (files, excludedCount, parseFailedCount) = await _sp.GetAllDocumentsAsync(_libraryName, ct, _opt.SecureSiteUrl);
             excludedSecure = excludedCount;
+            if (parseFailedCount > 0)
+            {
+                // One or more rows could not be parsed (Section 5 "Do not silently swallow
+                // document parsing errors"): fail this cycle closed, same as the pre-existing
+                // exception-based safeguard below -- no checkpoint save, no stale-point pruning.
+                cycleFailed = true;
+                _log.LogWarning("documents_parse_failed={Count} crawl_mode=Full run_id={RunId} one or more SharePoint item rows could not be parsed; this cycle will not advance the checkpoint or prune stale points.", parseFailedCount, runId);
+            }
             _log.LogInformation("📂 Found {Count} files in library.", files.Count);
 
             foreach (var file in files)
