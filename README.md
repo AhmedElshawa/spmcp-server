@@ -93,6 +93,12 @@ unit-tested, and lab-validated.
 
 ## 2. Architecture
 
+![Dalila architecture: Copilot Studio agent calls the MCP server, which performs hybrid SharePoint/Qdrant retrieval with per-user permission checks before returning redacted content or a secure document link](docs/images/architecture-diagram.png)
+
+*Conceptual overview of the end-to-end flow. The numbered steps above correspond to the
+component breakdown below; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the
+code-referenced detail.*
+
 ```
 User
   │
