@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/dalila-logo.png" alt="Dalila logo" width="128" />
+</p>
+
 # Dalila (دليلة)
 
 **What if AI could help you access sensitive information without seeing the sensitive values?**
