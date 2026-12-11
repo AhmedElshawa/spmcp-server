@@ -33,11 +33,10 @@ customer, financial, or personal data is used.
    before the secure link is issued — so the link only ever reaches someone who can already read
    that document in SharePoint.
 
-> **Demonstration video:** a recorded walkthrough for LinkedIn is planned but not yet produced.
-> *(Placeholder — pending.)*
->
-> **Original LinkedIn article:** ["Bringing Modern AI to On-Premises SharePoint: The Story Behind
-> Dalila (دليلة)"](https://www.linkedin.com/pulse/bringing-modern-ai-on-premises-sharepoint-story-behind-ahmed-elshawa-rol1e/)
+https://github.com/user-attachments/assets/b6fa77cb-5259-4e5b-adea-19afefcdc629
+
+**Original LinkedIn article:** ["Bringing Modern AI to On-Premises SharePoint: The Story Behind
+Dalila (دليلة)"](https://www.linkedin.com/pulse/bringing-modern-ai-on-premises-sharepoint-story-behind-ahmed-elshawa-rol1e/)
 
 No real secure-link URLs, tokens, banking details, or internal hostnames appear anywhere in this
 repository.
@@ -331,7 +330,7 @@ Potential future work — **none of the following is implemented today**:
 
 - Dalila LinkedIn article: ["Bringing Modern AI to On-Premises SharePoint: The Story Behind Dalila
   (دليلة)"](https://www.linkedin.com/pulse/bringing-modern-ai-on-premises-sharepoint-story-behind-ahmed-elshawa-rol1e/)
-- Demonstration video: *pending — to be recorded and linked here.*
+- Demonstration video: see [See Dalila in Action](#see-dalila-in-action) above.
 - Future technical articles: *to be added as they are published.*
 
 ## 9. Documentation Index
